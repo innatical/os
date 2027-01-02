@@ -5,18 +5,20 @@ use api::{
     DeployedServer, Deployment,
 };
 use gpui::{
-    AnyElement, App, Context, ElementId, Entity, FontWeight, IntoElement, ParentElement, SharedString, Styled,
-    Task, WeakEntity, div, prelude::FluentBuilder, px,
+    AnyElement, App, Context, ElementId, Entity, FontWeight, IntoElement, ParentElement, SharedString,
+    StatefulInteractiveElement, Styled, Task, WeakEntity, div, prelude::FluentBuilder, px,
 };
 
 use crate::{
     MONO,
     color::Color,
+    dialog,
     errors::error_text,
     format::when,
     parts::pending,
     session::Session,
     theme::Theme,
+    widgets::{Disable, Size, Variant, button},
 };
 
 pub struct Live {
@@ -359,7 +361,11 @@ pub fn version(item: &DeployedItem) -> String {
 
 /// A tick for each copy, lit while it's running.
 pub fn ticks(item: &DeployedItem, theme: &Theme) -> AnyElement {
-    let (up, most) = (item.copies_running(), item.copies.max(item.copies_running()));
+    marks(item.copies_running(), item.copies.max(item.copies_running()), theme)
+}
+
+/// A mark for each of `most` copies, with the ones that are up lit.
+pub fn marks(up: u32, most: u32, theme: &Theme) -> AnyElement {
     if most > 8 {
         return div().text_size(px(14.)).text_color(theme.mist).child(format!("{up}/{most}")).into_any_element();
     }
@@ -577,6 +583,28 @@ pub fn heading(title: impl Into<SharedString>, action: Option<AnyElement>) -> im
         .children(action)
 }
 
+/// A button that asks before it does something.
+pub fn confirm(
+    id: impl Into<SharedString>,
+    label: &'static str,
+    title: impl Into<SharedString>,
+    about: impl Into<SharedString>,
+    disabled: bool,
+    theme: &Theme,
+    go: impl Fn(&mut App) + Clone + 'static,
+) -> AnyElement {
+    let (title, about): (SharedString, SharedString) = (title.into(), about.into());
+    button(id.into(), label, Variant::Outline, Size::Small, theme)
+        .disabled(disabled)
+        .when(!disabled, |el| {
+            el.on_click(move |_, _, cx| {
+                let go = go.clone();
+                dialog::confirm(title.clone(), about.clone(), label, move |_, cx| go(cx), cx)
+            })
+        })
+        .into_any_element()
+}
+
 pub fn card(theme: &Theme) -> gpui::Div {
     div()
         .rounded_2xl()
@@ -592,6 +620,11 @@ pub fn list(theme: &Theme) -> gpui::Div {
         .rounded_2xl()
         .border_1()
         .border_color(theme.foreground.alpha(0.1))
+}
+
+/// Rounds a row that lights up to fit the ends of its [`list`], which doesn't clip its corners.
+pub fn fitted<E: Styled + FluentBuilder>(row: E, first: bool, last: bool) -> E {
+    row.when(first, |el| el.rounded_t(px(15.))).when(last, |el| el.rounded_b(px(15.)))
 }
 
 pub fn row(first: bool, theme: &Theme) -> gpui::Div {

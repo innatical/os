@@ -198,7 +198,7 @@ fn card(
     theme: &Theme,
 ) -> gpui::Stateful<gpui::Div> {
     let level = facts.level;
-    let (fill, lit) = if theme.dark { (theme.sheet, theme.card_surface) } else { (Color::WHITE, theme.sheet) };
+    let (fill, lit) = (surface(theme), if theme.dark { theme.card_surface } else { theme.sheet });
     let edge = match level {
         Level::Bad => level_text(Level::Bad, theme).alpha(0.7),
         _ => theme.foreground.alpha(0.14),
@@ -255,6 +255,15 @@ fn card(
         )
 }
 
+/// What cards lie on.
+pub fn backdrop(theme: &Theme) -> Color {
+    if theme.dark { theme.background } else { theme.accent.color.mix_oklch(14., Color::WHITE) }
+}
+
+pub fn surface(theme: &Theme) -> Color {
+    if theme.dark { theme.sheet } else { Color::WHITE }
+}
+
 pub fn per_second(value: f64) -> String {
     if value > 0. && value < 10. { format!("{value:.1}/s") } else { format!("{}/s", value.round()) }
 }
@@ -281,10 +290,9 @@ pub fn draw(
                 .h(px(place.height)),
         )
     });
-    let back = if theme.dark { theme.background } else { theme.accent.color.mix_oklch(14., Color::WHITE) };
     div()
         .rounded_2xl()
-        .bg(back)
+        .bg(backdrop(theme))
         .px_5()
         .py_6()
         .child(

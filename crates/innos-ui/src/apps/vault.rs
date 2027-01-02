@@ -8,23 +8,24 @@ use api::{
     passwords::{Entry, Kind},
 };
 use gpui::{
-    AnyElement, App, ClipboardItem, EntityId, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString,
-    Stateful, StatefulInteractiveElement, Styled, div, prelude::FluentBuilder, px,
+    AnyElement, App, ClipboardItem, EntityId, FontWeight, InteractiveElement, IntoElement, ParentElement, ScrollHandle,
+    SharedString, Stateful, StatefulInteractiveElement, Styled, div, prelude::FluentBuilder, px,
 };
 
 use crate::{
     MONO,
-    apps::sidebar::{self, GAP, TITLE},
-    sticky::sticky,
+    apps::{
+        files::{EDGE, scroll_edge},
+        sidebar::{self, GAP, TITLE},
+    },
     theme::Theme,
     widgets::icon,
-    wm::BAR,
 };
 
 const CLIPBOARD_CLEAR: Duration = Duration::from_secs(60);
 const COPIED: Duration = Duration::from_millis(1500);
 const SIDE_BY_SIDE: f32 = 600.;
-/// The space around a page on its sheet, which the dividing lines cross to reach the edges.
+/// The space around a page on its sheet.
 const SHEET: f32 = 16.;
 const SHORTEST: usize = 10;
 
@@ -37,18 +38,104 @@ pub fn side_by_side(owner: EntityId, cx: &App) -> bool {
     !sidebar::stacked(owner, cx) && room(owner, cx) >= SIDE_BY_SIDE
 }
 
-pub fn panes(owner: EntityId, list: gpui::Div, detail: Option<AnyElement>, theme: &Theme, cx: &App) -> AnyElement {
-    let list = list.flex().flex_col().gap_1().m(px(GAP - SHEET));
-    let Some(detail) = detail else { return list.into_any_element() };
-    let width = (room(owner, cx) * 0.38).clamp(220., 340.) + (SHEET - GAP) * 2.;
+/// Where the list and the page next to it are scrolled to.
+#[derive(Clone, Default)]
+pub struct Scrolls {
+    pub list: ScrollHandle,
+    pub page: ScrollHandle,
+}
+
+impl Scrolls {
+    pub fn to_top(&self) {
+        self.list.set_offset(Default::default());
+        self.page.set_offset(Default::default());
+    }
+}
+
+pub enum Content {
+    Page(AnyElement),
+    /// A list, and what's picked in it when there's space for both.
+    List(gpui::Div, Option<AnyElement>),
+}
+
+/// What's on the sheet. The sheet keeps to the window's height and scrolls inside, except in a narrow
+/// window, where it scrolls along with the large title.
+pub fn page(
+    owner: EntityId,
+    header: Option<Header>,
+    trouble: Option<AnyElement>,
+    content: Content,
+    scrolls: &Scrolls,
+    theme: &Theme,
+    cx: &App,
+) -> AnyElement {
+    let rows = |list: gpui::Div| list.flex().flex_col().gap_1().m(px(GAP - SHEET));
+    let header = header.map(|header| header.render(theme));
+    if sidebar::stacked(owner, cx) {
+        let content = match content {
+            Content::Page(page) => page,
+            Content::List(list, _) => rows(list).into_any_element(),
+        };
+        return div()
+            .flex()
+            .flex_col()
+            .flex_grow(1.)
+            .gap_4()
+            .children(header)
+            .children(trouble)
+            .child(content)
+            .into_any_element();
+    }
+    let body = match content {
+        Content::Page(page) => scrolling("page", page, &scrolls.page, theme).flex_1(),
+        Content::List(list, None) => scrolling("list", rows(list), &scrolls.list, theme).flex_1(),
+        Content::List(list, Some(detail)) => {
+            let width = (room(owner, cx) * 0.38).clamp(220., 340.) + SHEET * 2.;
+            div()
+                .flex()
+                .flex_1()
+                .min_h_0()
+                .child(scrolling("list", rows(list), &scrolls.list, theme).flex_none().w(px(width)))
+                .child(div().flex_none().w(px(1.)).bg(theme.foreground.alpha(0.08)))
+                .child(scrolling("page", detail, &scrolls.page, theme).flex_1())
+        }
+    };
     div()
-        .flex()
+        .relative()
         .flex_grow(1.)
-        .gap_4()
-        .child(list.flex_none().w(px(width)))
-        .child(div().flex_none().w(px(1.)).my(px(-SHEET)).bg(theme.foreground.alpha(0.08)))
-        .child(div().flex_1().min_w_0().child(sticky("secret", detail, BAR, 0.)))
+        .child(
+            div()
+                .absolute()
+                .inset(px(-SHEET))
+                .flex()
+                .flex_col()
+                .children(header.map(|header| div().flex_none().px(px(SHEET)).pt(px(SHEET)).child(header)))
+                .children(trouble.map(|trouble| div().flex_none().px(px(SHEET)).pt(px(SHEET)).child(trouble)))
+                .child(body),
+        )
         .into_any_element()
+}
+
+fn scrolling(id: &'static str, content: impl IntoElement, scroll: &ScrollHandle, theme: &Theme) -> gpui::Div {
+    div()
+        .relative()
+        .flex()
+        .flex_col()
+        .min_w_0()
+        .min_h_0()
+        .child(
+            div()
+                .id(id)
+                .track_scroll(scroll)
+                .overflow_y_scroll()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h_0()
+                .child(div().flex().flex_col().flex_grow(1.).flex_shrink_0().p(px(SHEET)).child(content)),
+        )
+        .child(scroll_edge(scroll, false, EDGE, 0., theme.sheet))
+        .child(scroll_edge(scroll, true, EDGE, 14., theme.sheet))
 }
 
 pub struct Header {
@@ -64,7 +151,7 @@ impl Header {
         Self { title, about: about.into(), actions }
     }
 
-    pub fn render(self, theme: &Theme) -> gpui::Div {
+    fn render(self, theme: &Theme) -> gpui::Div {
         div()
             .flex()
             .flex_wrap()

@@ -3443,7 +3443,7 @@ fn slash(color: Color) -> impl IntoElement {
 }
 
 /// How far the edge of a scrolling area is softened when no bar covers it.
-const EDGE: f32 = 28.;
+pub(super) const EDGE: f32 = 28.;
 
 fn measure_height(height: Rc<Cell<f32>>, owner: gpui::EntityId) -> impl IntoElement {
     canvas(
@@ -3480,7 +3480,7 @@ fn fit_tail(scroll: &ScrollHandle, tail: &Rc<Cell<f32>>, owner: gpui::EntityId) 
 }
 
 /// Blurs the last `height` of a scrolling area while there's more past it, clearing up toward the middle.
-fn scroll_edge(scroll: &ScrollHandle, bottom: bool, height: f32, corner: f32, shade: Color) -> gpui::Canvas<()> {
+pub(super) fn scroll_edge(scroll: &ScrollHandle, bottom: bool, height: f32, corner: f32, shade: Color) -> gpui::Canvas<()> {
     let scroll = scroll.clone();
     let edge = canvas(
         |_, _, _| {},

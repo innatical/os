@@ -1,23 +1,31 @@
-use api::{Deployment, ProjectVault, ServiceVault};
+use std::collections::BTreeMap;
+
+use api::{DeployVaults, Deployment};
 use gpui::{
-    AnyElement, AppContext, Context, Entity, FontWeight, IntoElement, ParentElement, Render,
+    AnyElement, AppContext, Context, Entity, EntityId, FontWeight, InteractiveElement, IntoElement, ParentElement, Render,
     SharedString, StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
 };
 
 use super::{
     Go, Route,
-    shared::{Busy, Done, Live, ago, amber_text, code, heading, hint, land, list, row},
+    shared::{
+        AMBER, Busy, Done, Live, amber_text, code, confirm, families, fitted, heading, hint, land, list, since, title,
+    },
 };
 use crate::{
-    MONO, dialog,
+    DISPLAY, MONO,
+    apps::sidebar,
+    color::Color,
+    dialog,
     errors::error_text,
-    parts::problem,
+    launch::{admin, may_in},
+    parts::{problem, tabular},
     session::Session,
     theme::Theme,
-    widgets::{Disable, Size, TextInput, Variant, button, icon},
+    widgets::{Disable, Size, TextInput, Variant, button, icon, icon_button},
 };
 
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Target {
     Shared,
     Service(String),
@@ -40,6 +48,24 @@ struct SecretDialog {
     live: Entity<Live>,
     pending: bool,
     problem: Option<SharedString>,
+}
+
+async fn replace_shared(api: &api::Api, name: String, value: String) -> Result<(), api::ApiError> {
+    let found = api.secrets("server").await?.into_iter().find(|s| s.name == name);
+    let note = found.as_ref().map(|s| s.note.clone()).unwrap_or_default();
+    let secret = api::Secret { name, value, note };
+    match found {
+        Some(old) => api.change_secret("server", &old.id, &secret).await?,
+        None => api.create_secret("server", &secret).await?,
+    };
+    Ok(())
+}
+
+async fn delete_shared(api: &api::Api, name: &str) -> Result<(), api::ApiError> {
+    if let Some(found) = api.secrets("server").await?.into_iter().find(|s| s.name == name) {
+        api.delete_secret("server", &found.id).await?;
+    }
+    Ok(())
 }
 
 impl SecretDialog {
@@ -93,33 +119,22 @@ impl SecretDialog {
         if name.is_empty() || value.is_empty() || self.pending {
             return;
         }
-        let (api, target, live) = (
+        let (api, target, live, replaces) = (
             cx.global::<Session>().api.clone(),
             self.target.clone(),
             self.live.downgrade(),
+            self.name.is_some(),
         );
         self.pending = true;
         self.problem = None;
         cx.notify();
         cx.spawn(async move |this, cx| {
             let result = match &target {
-                Target::Service(app) => api
-                    .set_service_secret(app, &name, &value)
-                    .await
-                    .map(Done::View),
-                Target::Project(project) => api
-                    .set_project_secret(project, &name, &value)
-                    .await
-                    .map(Done::View),
+                Target::Service(app) => api.set_service_secret(app, &name, &value).await.map(Done::View),
+                Target::Project(project) => api.set_project_secret(project, &name, &value).await.map(Done::View),
+                Target::Shared if replaces => replace_shared(&api, name, value).await.map(|_| Done::Refresh),
                 Target::Shared => api
-                    .create_secret(
-                        "server",
-                        &api::Secret {
-                            name,
-                            value,
-                            note: String::new(),
-                        },
-                    )
+                    .create_secret("server", &api::Secret { name, value, note: String::new() })
                     .await
                     .map(|_| Done::Refresh),
             };
@@ -144,32 +159,17 @@ impl Render for SecretDialog {
         let theme = *cx.global::<Theme>();
         let ready =
             !self.chosen(cx).is_empty() && !self.value.read(cx).value().is_empty() && !self.pending;
-        let place = match &self.target {
-            Target::Service(app) => format!("{app}'s vault"),
-            Target::Project(project) => format!("the {project} project's vault"),
-            Target::Shared => "the shared vault".into(),
-        };
         let title = match &self.name {
-            None => format!("Add a secret to {place}"),
+            None => "Add a secret".to_owned(),
             Some(name) => format!("Set {name}"),
         };
-        let mut description = String::new();
-        if !self.used_by.is_empty() {
-            description.push_str(&format!(
-                "{} {} with the new value. ",
-                self.used_by.join(", "),
-                if self.used_by.len() == 1 {
-                    "restarts"
-                } else {
-                    "restart"
-                }
-            ));
-        }
-        description.push_str(match self.target {
-            Target::Service(_) => "Only this service gets it.",
-            Target::Project(_) => "Every service in the project that lists it can use it, unless its own vault has one with the same name.",
-            Target::Shared => "Every service that lists it can use it, unless its own vault or project has one with the same name.",
-        });
+        let about = match (&self.target, self.used_by.len()) {
+            (_, 1) => format!("{} restarts with it.", self.used_by[0]),
+            (_, 2..) => format!("{} restart with it.", self.used_by.join(", ")),
+            (Target::Service(app), _) => format!("Only for {app}."),
+            (Target::Project(project), _) => format!("For services in {project} that list it."),
+            (Target::Shared, _) => "For any service that lists it.".to_owned(),
+        };
         let label = |text: &'static str| {
             div()
                 .text_size(px(14.))
@@ -177,7 +177,7 @@ impl Render for SecretDialog {
                 .child(text)
         };
         dialog::card(528., &theme)
-            .child(dialog::header(title, description, &theme))
+            .child(dialog::header(title, about, &theme))
             .when(self.name.is_none(), |el| {
                 el.child(
                     div()
@@ -218,6 +218,64 @@ impl Render for SecretDialog {
     }
 }
 
+/// Where a secret's value comes from.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Place {
+    Project,
+    Service(String),
+    Shared,
+    /// Another vault, which the deploy file names.
+    Vault(String),
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Found {
+    users: Vec<String>,
+    missing: bool,
+    set_at: Option<i64>,
+}
+
+/// Every secret a project's services use or its vaults hold. Ones without a project only have vaults of their own.
+fn secrets_of(project: &str, vaults: &DeployVaults) -> Vec<(String, Place, Found)> {
+    let mut found: BTreeMap<(String, Place), Found> = BTreeMap::new();
+    for vault in vaults.services.iter().filter(|v| !v.removed && v.project.as_deref().unwrap_or_default() == project) {
+        for need in &vault.needs {
+            let other = || need.vault.clone().unwrap_or_default();
+            let place = match need.from.as_deref() {
+                None if need.name.contains('/') => Place::Vault(other()),
+                None if project.is_empty() => Place::Service(vault.service.clone()),
+                None | Some("project") => Place::Project,
+                Some("service") => Place::Service(vault.service.clone()),
+                Some("inherited") => Place::Service(other()),
+                Some("vault") => Place::Vault(other()),
+                Some(_) => Place::Shared,
+            };
+            let entry = found.entry((need.name.clone(), place)).or_default();
+            entry.users.push(vault.service.clone());
+            entry.missing |= need.from.is_none();
+        }
+        for own in &vault.own {
+            found.entry((own.name.clone(), Place::Service(vault.service.clone()))).or_default().set_at = Some(own.updated_at);
+        }
+    }
+    for own in vaults.projects.iter().filter(|p| p.project == project).flat_map(|p| &p.own) {
+        found.entry((own.name.clone(), Place::Project)).or_default().set_at = Some(own.updated_at);
+    }
+    let mut found: Vec<_> = found.into_iter().map(|((name, place), found)| (name, place, found)).collect();
+    found.sort_by_key(|(_, _, found)| !found.missing);
+    found
+}
+
+/// How many secrets a project has, and how many of them aren't set.
+pub fn counts(project: &str, vaults: &DeployVaults) -> (usize, usize) {
+    let found = secrets_of(project, vaults);
+    (found.len(), found.iter().filter(|(_, _, f)| f.missing).count())
+}
+
+fn short(service: &str, project: &str) -> String {
+    service.strip_prefix(project).and_then(|rest| rest.strip_prefix('-')).unwrap_or(service).to_owned()
+}
+
 fn locked(theme: &Theme) -> AnyElement {
     div()
         .flex()
@@ -226,7 +284,71 @@ fn locked(theme: &Theme) -> AnyElement {
         .text_size(px(14.))
         .text_color(amber_text(theme))
         .child(icon("lock").size_3().text_color(amber_text(theme)))
-        .child("This server can't open the vault yet. Unlock it in the Secrets app.")
+        .child("Locked. Unlock it in the Secrets app.")
+        .into_any_element()
+}
+
+/// One secret on a line: its name, what it's for or where it's from, and what can be done with it.
+fn line(
+    first: bool,
+    name: &str,
+    about: impl Into<SharedString>,
+    missing: bool,
+    set_at: Option<i64>,
+    actions: Vec<AnyElement>,
+    theme: &Theme,
+) -> gpui::Div {
+    div()
+        .flex()
+        .items_center()
+        .gap_3()
+        .pl_4()
+        .pr_2()
+        .min_h(px(48.))
+        .text_size(px(14.))
+        .when(!first, |el| el.border_t_1().border_color(theme.foreground.alpha(0.1)))
+        .child(icon("key").size(px(12.)).flex_none().text_color(if missing { Color::hex(AMBER) } else { theme.mist }))
+        .child(div().min_w_0().truncate().font_family(MONO).text_size(px(13.)).child(name.to_owned()))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_color(if missing { amber_text(theme) } else { theme.mist })
+                .child(about.into()),
+        )
+        .children(set_at.map(|at| div().flex_none().text_color(theme.mist).font_features(tabular()).child(since(at))))
+        .child(div().flex().flex_none().items_center().gap_1().pr_2().children(actions))
+}
+
+fn add_button(id: &'static str, theme: &Theme) -> gpui::Stateful<gpui::Div> {
+    button(id, "", Variant::Outline, Size::Small, theme)
+        .child(icon("plus").size(px(12.)).text_color(theme.foreground))
+        .child("Add")
+}
+
+fn set_button(id: String, missing: bool, theme: &Theme) -> gpui::Stateful<gpui::Div> {
+    let (label, variant) = if missing { ("Set", Variant::Primary) } else { ("Replace", Variant::Outline) };
+    button(SharedString::from(id), label, variant, Size::Small, theme)
+}
+
+fn delete_button(
+    id: String,
+    name: &str,
+    about: &'static str,
+    disabled: bool,
+    theme: &Theme,
+    delete: impl Fn(&mut gpui::App) + Clone + 'static,
+) -> AnyElement {
+    let title = format!("Delete {name}?");
+    icon_button(SharedString::from(id), "trash", theme)
+        .disabled(disabled)
+        .when(!disabled, |el| {
+            el.on_click(move |_, _, cx| {
+                let delete = delete.clone();
+                dialog::confirm(title.clone(), about, "Delete", move |_, cx| delete(cx), cx)
+            })
+        })
         .into_any_element()
 }
 
@@ -258,44 +380,15 @@ impl ServiceSecrets {
         }
     }
 
-    fn edit(
-        &self,
-        name: Option<String>,
-        target: Option<Target>,
-        used_by: Vec<String>,
-        cx: &mut Context<Self>,
-    ) {
-        let target = target.unwrap_or_else(|| Target::Service(self.app.clone()));
-        let live = self.live.clone();
-        let view = cx.new(|cx| SecretDialog::new(target, name, used_by, live, cx));
-        dialog::show(view, cx);
-    }
-
-    fn delete_button(
-        &self,
-        name: &str,
-        description: &'static str,
-        theme: &Theme,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    fn trash(&self, name: &str, about: &'static str, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let this = cx.entity().downgrade();
         let (app, target) = (self.app.clone(), name.to_owned());
-        dialog::confirm_button(
-            format!("delete-{name}"),
-            "Delete",
-            format!("Delete {name} from {app}?"),
-            description,
-            self.pending,
-            theme,
-            move |cx| {
-                let (app, name) = (app.clone(), target.clone());
-                let _ = this.update(cx, |this, cx| {
-                    this.act(cx, async move |api| {
-                        api.delete_service_secret(&app, &name).await.map(Done::View)
-                    })
-                });
-            },
-        )
+        delete_button(format!("delete-{name}"), name, about, self.pending, theme, move |cx| {
+            let (app, name) = (app.clone(), target.clone());
+            let _ = this.update(cx, |this, cx| {
+                this.act(cx, async move |api| api.delete_service_secret(&app, &name).await.map(Done::View))
+            });
+        })
     }
 }
 
@@ -305,232 +398,93 @@ impl Render for ServiceSecrets {
         let Some(view) = self.live.read(cx).view.clone() else {
             return div().into_any_element();
         };
-        let vault = view
-            .vaults
-            .services
-            .iter()
-            .find(|v| v.service == self.app)
-            .cloned();
-        let needs = vault.as_ref().map(|v| v.needs.clone()).unwrap_or_default();
-        let own = vault.as_ref().map(|v| v.own.clone()).unwrap_or_default();
-        let extra: Vec<_> = own
-            .iter()
-            .filter(|o| !needs.iter().any(|n| n.name == o.name))
-            .cloned()
-            .collect();
-        let within = vault.as_ref().and_then(|v| v.project.clone());
-        let sets = crate::launch::may_in("secrets", within.as_deref(), cx);
-        let add = button(
-            "add-service-secret",
-            "Add a secret",
-            Variant::Ghost,
-            Size::Small,
-            &theme,
-        )
-        .text_color(theme.mist)
-        .on_click(cx.listener(|this, _, _, cx| this.edit(None, None, Vec::new(), cx)));
-        let mut section = div()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .child(heading("Secrets", sets.then(|| add.into_any_element())));
-        if vault.as_ref().is_some_and(|v| v.locked)
-            || (view.vaults.locked && needs.iter().any(|n| n.from.is_none()))
-        {
+        let vault = view.vaults.services.iter().find(|v| v.service == self.app);
+        let needs = vault.map(|v| v.needs.as_slice()).unwrap_or_default();
+        let own = vault.map(|v| v.own.as_slice()).unwrap_or_default();
+        let project = vault.and_then(|v| v.project.clone());
+        let sets = may_in("secrets", project.as_deref(), cx);
+        let add = sets.then(|| {
+            let (live, app) = (self.live.clone(), self.app.clone());
+            add_button("add-service-secret", &theme)
+                .on_click(move |_, _, cx| ask(Target::Service(app.clone()), None, Vec::new(), &live, cx))
+                .into_any_element()
+        });
+        let mut section = div().flex().flex_col().gap_3().child(heading("Secrets", add));
+        if vault.is_some_and(|v| v.locked) || (view.vaults.locked && needs.iter().any(|n| n.from.is_none())) {
             section = section.child(locked(&theme));
         }
-        if needs.is_empty() && extra.is_empty() {
-            section = section.child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap_x_1()
-                    .text_size(px(14.))
-                    .text_color(theme.mist)
-                    .child("None. List names under")
-                    .child(code("secrets", &theme))
-                    .child("in the deploy file, and the service gets each one as an environment variable."),
-            );
-        } else {
-            let mut rows = list(&theme);
-            let mut first = true;
-            let project = vault.as_ref().and_then(|v| v.project.clone());
-            for need in &needs {
-                let from = |place: &str| need.vault.clone().unwrap_or_else(|| place.to_owned());
-                let (text, tone) = match need.from.as_deref() {
-                    Some("service") => ("This service".to_owned(), theme.mist),
-                    Some("inherited") => (format!("From {}", from("its service")), theme.mist),
-                    Some("project") => (format!("The {} project", from("its")), theme.mist),
-                    Some("vault") => (format!("From the {} vault", from("other")), theme.mist),
-                    None if need.name.contains('/') => (
-                        "Not set, or its vault isn't open to deploys, so it waits".to_owned(),
-                        amber_text(&theme),
-                    ),
-                    Some(_) => ("Shared".to_owned(), theme.mist),
-                    None => ("Not set, so it waits".to_owned(), amber_text(&theme)),
-                };
-                let updated = own
-                    .iter()
-                    .find(|o| o.name == need.name)
-                    .map(|o| o.updated_at);
-                let text = match (need.from.as_deref(), updated) {
-                    (Some("service"), Some(at)) => format!("{text} · set {}", ago(Some(at))),
-                    _ => text,
-                };
-                let label = match (need.from.as_deref(), &project) {
-                    (Some("service"), _) => "Replace".to_owned(),
-                    (Some(_), _) => "Set for this service".to_owned(),
-                    (None, Some(project)) => format!("Set for {project}"),
-                    (None, None) => "Set".to_owned(),
-                };
-                let target = match (need.from.as_deref(), &project) {
-                    (None, Some(project)) => Some(Target::Project(project.clone())),
-                    _ => None,
+        let mut rows = Vec::new();
+        for need in needs {
+            let missing = need.from.is_none();
+            let mine = need.from.as_deref() == Some("service");
+            let other = || need.vault.clone().unwrap_or_default();
+            let about = match need.from.as_deref() {
+                None => "Not set".to_owned(),
+                Some("service") => String::new(),
+                Some("inherited" | "vault") => other(),
+                Some("project") => project.clone().unwrap_or_default(),
+                Some(_) => "Shared".to_owned(),
+            };
+            let mut actions = Vec::new();
+            if sets && !need.name.contains('/') {
+                let target = match &project {
+                    Some(project) if missing => Target::Project(project.clone()),
+                    _ => Target::Service(self.app.clone()),
                 };
                 let used_by = match &target {
-                    Some(Target::Project(project)) => waiting_in(&view, project, &need.name),
+                    Target::Project(project) => waiting_in(&view, project, &need.name),
                     _ => vec![self.app.clone()],
                 };
-                let name = need.name.clone();
-                let fallback = project
-                    .as_ref()
-                    .and_then(|p| view.vaults.projects.iter().find(|v| &v.project == p))
-                    .is_some_and(|v| v.own.iter().any(|s| s.name == need.name))
-                    || view.vaults.shared.iter().any(|s| s.name == need.name);
-                let elsewhere = need.name.contains('/');
-                let mut item = row(first, &theme)
-                    .child(
-                        icon("key")
-                            .size(px(13.))
-                            .text_color(if need.from.is_some() {
-                                theme.mist
-                            } else {
-                                crate::color::Color::hex(super::shared::AMBER)
-                            }),
-                    )
-                    .child(
-                        div()
-                            .min_w_0()
-                            .flex_1()
-                            .child(
-                                div()
-                                    .font_family(MONO)
-                                    .text_size(px(14.))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .child(need.name.clone()),
-                            )
-                            .child(div().text_size(px(14.)).text_color(tone).child(text)),
-                    )
-                    .when(!elsewhere && sets, |el| {
-                        el.child(
-                            button(
-                                SharedString::from(format!("set-{}", need.name)),
-                                label,
-                                Variant::Outline,
-                                Size::Small,
-                                &theme,
-                            )
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.edit(Some(name.clone()), target.clone(), used_by.clone(), cx)
-                            })),
-                        )
-                    });
-                if need.from.as_deref() == Some("service") && sets {
-                    item = item.child(self.delete_button(
-                        &need.name,
-                        if fallback { "It falls back to the project's or shared vault's value and restarts." } else { "It keeps running with the old value, but can't be deployed again until it's set." },
-                        &theme,
-                        cx,
-                    ));
-                }
-                rows = rows.child(item);
-                first = false;
-            }
-            for own in &extra {
-                rows = rows.child(
-                    row(first, &theme)
-                        .child(icon("key").size(px(13.)).text_color(theme.mist))
-                        .child(
-                            div()
-                                .min_w_0()
-                                .flex_1()
-                                .child(
-                                    div()
-                                        .font_family(MONO)
-                                        .text_size(px(14.))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .child(own.name.clone()),
-                                )
-                                .child(hint(
-                                    "Not listed in the deploy file, so it isn't used",
-                                    &theme,
-                                )),
-                        )
-                        .when(sets, |el| {
-                            el.child(self.delete_button(
-                                &own.name,
-                                "Nothing uses it, so nothing changes.",
-                                &theme,
-                                cx,
-                            ))
-                        }),
+                let (live, name) = (self.live.clone(), need.name.clone());
+                let id = format!("set-{}", need.name);
+                let set = if missing || mine {
+                    set_button(id, missing, &theme)
+                } else {
+                    button(SharedString::from(id), "Override", Variant::Outline, Size::Small, &theme)
+                };
+                actions.push(
+                    set.on_click(move |_, _, cx| ask(target.clone(), Some(name.clone()), used_by.clone(), &live, cx))
+                        .into_any_element(),
                 );
-                first = false;
             }
-            section = section.child(rows);
+            if mine && sets {
+                let of_project = view.vaults.projects.iter().filter(|v| Some(&v.project) == project.as_ref());
+                let fallback = of_project.flat_map(|v| &v.own).chain(&view.vaults.shared).any(|s| s.name == need.name);
+                let about = if fallback {
+                    "It restarts with the project's or shared value."
+                } else {
+                    "It can't be deployed again until it's set."
+                };
+                actions.push(self.trash(&need.name, about, &theme, cx));
+            }
+            let set_at = own.iter().find(|o| mine && o.name == need.name).map(|o| o.updated_at);
+            rows.push(line(rows.is_empty(), &need.name, about, missing, set_at, actions, &theme));
+        }
+        for extra in own.iter().filter(|o| !needs.iter().any(|n| n.name == o.name)) {
+            let actions = sets.then(|| self.trash(&extra.name, "Nothing uses it.", &theme, cx)).into_iter().collect();
+            rows.push(line(rows.is_empty(), &extra.name, "Not used", false, Some(extra.updated_at), actions, &theme));
         }
         section
+            .child(if rows.is_empty() { none_listed(&theme) } else { list(&theme).children(rows).into_any_element() })
             .children(self.problem.clone().map(|p| problem(p, &theme)))
             .into_any_element()
     }
 }
 
-fn summary(vault: &ServiceVault, theme: &Theme) -> (String, crate::color::Color) {
-    let missing: Vec<&str> = vault
-        .needs
-        .iter()
-        .filter(|n| n.from.is_none())
-        .map(|n| n.name.as_str())
-        .collect();
-    if vault.removed {
-        return ("Not in the deploy file anymore".into(), theme.mist);
-    }
-    if !missing.is_empty() {
-        return (format!("Needs {}", missing.join(", ")), amber_text(theme));
-    }
-    if vault.needs.is_empty() {
-        return (format!("{} unused", vault.own.len()), theme.mist);
-    }
-    let count = |place: &str| {
-        vault
-            .needs
-            .iter()
-            .filter(|n| n.from.as_deref() == Some(place))
-            .count()
-    };
-    let (shared, project, inherited) = (
-        count("server") + count("vault"),
-        count("project"),
-        count("inherited"),
-    );
-    let own = vault.needs.len() - shared - project - inherited;
-    let parts: Vec<String> = [
-        (own > 0).then(|| format!("{own} of its own")),
-        (inherited > 0).then(|| format!("{inherited} from its service")),
-        vault
-            .project
-            .as_ref()
-            .filter(|_| project > 0)
-            .map(|p| format!("{project} from {p}")),
-        (shared > 0).then(|| format!("{shared} shared")),
-    ]
-    .into_iter()
-    .flatten()
-    .collect();
-    (parts.join(" · "), theme.mist)
+fn none_listed(theme: &Theme) -> AnyElement {
+    div()
+        .flex()
+        .flex_wrap()
+        .gap_x_1()
+        .text_size(px(14.))
+        .text_color(theme.mist)
+        .child("None yet. List them under")
+        .child(code("secrets", theme))
+        .child("in the deploy file.")
+        .into_any_element()
 }
 
-pub fn waiting_in(view:&Deployment, project: &str, name: &str) -> Vec<String> {
+pub fn waiting_in(view: &Deployment, project: &str, name: &str) -> Vec<String> {
     view.vaults
         .services
         .iter()
@@ -544,9 +498,19 @@ pub fn waiting_in(view:&Deployment, project: &str, name: &str) -> Vec<String> {
         .collect()
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub enum At {
+    /// Every project, with how many secrets it has.
+    Everything,
+    Project(String),
+    Shared,
+}
+
 pub struct SecretsPage {
+    at: At,
     live: Entity<Live>,
     go: Go,
+    owner: EntityId,
     pending: bool,
     problem: Option<SharedString>,
 }
@@ -562,259 +526,250 @@ impl Busy for SecretsPage {
 }
 
 impl SecretsPage {
-    pub fn new(live: Entity<Live>, go: Go, cx: &mut Context<Self>) -> Self {
+    pub fn new(live: Entity<Live>, go: Go, owner: EntityId, cx: &mut Context<Self>) -> Self {
         cx.observe(&live, |_, _, cx| cx.notify()).detach();
         Self {
+            at: At::Everything,
             live,
             go,
+            owner,
             pending: false,
             problem: None,
         }
     }
 
-    fn project(
-        &self,
-        vault: &ProjectVault,
-        view: &Deployment,
-        theme: &Theme,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let project = vault.project.clone();
-        let mut names: Vec<String> = view
-            .vaults
-            .services
-            .iter()
-            .filter(|v| v.project.as_deref() == Some(project.as_str()))
-            .flat_map(|v| {
-                v.needs
-                    .iter()
-                    .filter(|n| {
-                        !n.name.contains('/') && matches!(n.from.as_deref(), None | Some("project"))
-                    })
-                    .map(|n| n.name.clone())
-            })
-            .chain(vault.own.iter().map(|s| s.name.clone()))
-            .collect();
-        names.sort();
-        names.dedup();
-        let live = self.live.clone();
-        let target = project.clone();
-        let sets = crate::launch::may_in("secrets", Some(&project), cx);
-        let add = button(
-            SharedString::from(format!("add-{project}")),
-            "Add a secret",
-            Variant::Ghost,
-            Size::Small,
-            theme,
-        )
-        .text_color(theme.mist)
-        .on_click(move |_, _, cx| {
-            let live = live.clone();
-            let target = Target::Project(target.clone());
-            let view = cx.new(|cx| SecretDialog::new(target, None, Vec::new(), live, cx));
-            dialog::show(view, cx);
-        });
-        let mut section = div().flex().flex_col().gap_3().child(heading(
-            format!("The {project} project"),
-            sets.then(|| add.into_any_element()),
-        ));
-        if vault.locked {
-            section = section.child(locked(theme));
+    pub fn show(&mut self, at: At, cx: &mut Context<Self>) {
+        if self.at != at {
+            self.at = at;
+            self.problem = None;
+            cx.notify();
         }
-        if names.is_empty() {
-            return section
-                .child(hint(
-                    if vault.removed {
-                        "Nothing here, and the project isn't in the deploy file anymore."
-                    } else {
-                        "Nothing here yet. A secret you add here reaches every service in the project that lists it."
-                    },
-                    theme,
-                ))
-                .into_any_element();
-        }
-        let mut rows = list(theme);
-        for (i, name) in names.into_iter().enumerate() {
-            let set = vault.own.iter().find(|s| s.name == name).map(|s| s.updated_at);
-            let users = waiting_in(view, &project, &name);
-            let (text, tone) = match (set, users.is_empty()) {
-                (Some(at), true) => (format!("Set {} · not used", ago(Some(at))), theme.mist),
-                (Some(at), false) => (
-                    format!("Set {} · used by {}", ago(Some(at)), users.join(", ")),
-                    theme.mist,
-                ),
-                (None, _) => (
-                    format!(
-                        "Not set, so {} {}",
-                        users.join(", "),
-                        if users.len() == 1 { "waits" } else { "wait" }
-                    ),
-                    amber_text(theme),
-                ),
-            };
-            let live = self.live.clone();
-            let (target, secret, used_by) = (project.clone(), name.clone(), users.clone());
-            let mut item = row(i == 0, theme)
-                .child(icon("key").size(px(13.)).text_color(if set.is_some() {
-                    theme.mist
-                } else {
-                    crate::color::Color::hex(super::shared::AMBER)
-                }))
-                .child(
-                    div()
-                        .min_w_0()
-                        .flex_1()
-                        .child(
-                            div()
-                                .font_family(MONO)
-                                .text_size(px(14.))
-                                .font_weight(FontWeight::MEDIUM)
-                                .child(name.clone()),
-                        )
-                        .child(div().text_size(px(14.)).text_color(tone).child(text)),
-                )
-                .children(sets.then(|| {
-                    button(
-                        SharedString::from(format!("set-{project}-{name}")),
-                        if set.is_some() { "Replace" } else { "Set" },
-                        Variant::Outline,
-                        Size::Small,
-                        theme,
-                    )
-                    .on_click(move |_, _, cx| {
-                        let live = live.clone();
-                        let target = Target::Project(target.clone());
-                        let (secret, used_by) = (secret.clone(), used_by.clone());
-                        let view = cx.new(|cx| {
-                            SecretDialog::new(target, Some(secret), used_by, live, cx)
-                        });
-                        dialog::show(view, cx);
-                    })
-                }));
-            if set.is_some() && sets {
-                let this = cx.entity().downgrade();
-                let (target, secret) = (project.clone(), name.clone());
-                item = item.child(dialog::confirm_button(
-                    format!("delete-{project}-{name}"),
-                    "Delete",
-                    format!("Delete {name} from {project}?"),
-                    if users.is_empty() {
-                        "Nothing uses it, so nothing changes."
-                    } else {
-                        "Services that use it fall back to the shared vault, or keep running until they're deployed again."
-                    },
-                    self.pending,
-                    theme,
-                    move |cx| {
-                        let (project, name) = (target.clone(), secret.clone());
-                        let _ = this.update(cx, |this, cx| {
-                            this.act(cx, async move |api| {
-                                api.delete_project_secret(&project, &name).await.map(Done::View)
-                            })
-                        });
-                    },
-                ));
-            }
-            rows = rows.child(item);
-        }
-        section.child(rows).into_any_element()
     }
 
-    fn services(&self, view: &Deployment, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        let services: Vec<&ServiceVault> = view
-            .vaults
-            .services
-            .iter()
-            .filter(|v| !v.needs.is_empty() || !v.own.is_empty())
+    fn everything(&self, view: &Deployment, theme: &Theme) -> AnyElement {
+        let vaults = &view.vaults;
+        let mut projects: Vec<String> =
+            families(view).into_iter().flat_map(|f| f.environments).map(|(_, project)| project).collect();
+        let held = vaults.services.iter().map(|v| v.project.clone().unwrap_or_default());
+        for project in held.chain(vaults.projects.iter().map(|p| p.project.clone())) {
+            if !projects.contains(&project) {
+                projects.push(project);
+            }
+        }
+        let gone = |project: &str| vaults.services.iter().any(|v| v.removed && v.project.as_deref().unwrap_or_default() == project);
+        let mut rows: Vec<(String, usize, usize, Route)> = projects
+            .into_iter()
+            .map(|project| {
+                let (count, missing) = counts(&project, vaults);
+                (project, count, missing)
+            })
+            .filter(|(project, count, _)| !project.is_empty() || *count > 0 || gone(project))
+            .map(|(project, count, missing)| (title(&project, view), count, missing, Route::Vault(project)))
             .collect();
-        let section = div()
+        rows.push(("Shared".into(), vaults.shared.len(), 0, Route::Shared));
+        let last = rows.len() - 1;
+        list(theme)
+            .text_size(px(14.))
+            .children(rows.into_iter().enumerate().map(|(index, (name, count, missing, route))| {
+                let (go, hover) = (self.go.clone(), theme.hover);
+                fitted(div(), index == 0, index == last)
+                    .id(("vault", index))
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .px_4()
+                    .py(px(11.))
+                    .when(index > 0, |el| el.border_t_1().border_color(theme.foreground.alpha(0.1)))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(hover))
+                    .font_features(tabular())
+                    .on_click(move |_, _, cx| go(route.clone(), cx))
+                    .child(div().flex_1().min_w_0().truncate().font_weight(FontWeight::MEDIUM).child(name))
+                    .when(missing > 0, |el| {
+                        el.child(div().flex_none().text_color(amber_text(theme)).child(format!("{missing} not set")))
+                    })
+                    .child(div().flex_none().min_w(px(20.)).text_right().text_color(theme.mist).child(count.to_string()))
+                    .child(icon("chevron-right").size(px(11.)).flex_none().text_color(theme.mist))
+            }))
+            .into_any_element()
+    }
+
+    fn project(&self, project: &str, view: &Deployment, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let scope = Some(project).filter(|p| !p.is_empty());
+        let sets = may_in("secrets", scope, cx);
+        let add = scope.filter(|_| sets).map(|project| {
+            let (live, target) = (self.live.clone(), Target::Project(project.to_owned()));
+            add_button("add-secret", theme)
+                .on_click(move |_, _, cx| ask(target.clone(), None, Vec::new(), &live, cx))
+                .into_any_element()
+        });
+        let found = secrets_of(project, &view.vaults);
+        let mine = |p: &Option<String>| p.as_deref().unwrap_or_default() == project;
+        let shut = view.vaults.locked
+            || view.vaults.projects.iter().any(|p| p.project == project && p.locked)
+            || view.vaults.services.iter().any(|v| mine(&v.project) && v.locked);
+        let rows: Vec<_> = found
+            .into_iter()
+            .enumerate()
+            .map(|(index, (name, place, found))| {
+                let users: Vec<String> = found.users.iter().map(|u| short(u, project)).collect();
+                let used = if users.is_empty() { "Not used".to_owned() } else { users.join(", ") };
+                let about = match &place {
+                    Place::Service(app) if scope.is_some() && !users.is_empty() => format!("Only {}", short(app, project)),
+                    Place::Shared => format!("{used} · Shared"),
+                    Place::Vault(vault) if !vault.is_empty() => format!("{used} · {vault}"),
+                    _ => used,
+                };
+                let target = match place {
+                    Place::Project => Some(Target::Project(project.to_owned())),
+                    Place::Service(app) => Some(Target::Service(app)),
+                    Place::Shared | Place::Vault(_) => None,
+                };
+                let actions = target.filter(|_| sets).map(|target| self.actions(&name, target, &found, theme, cx));
+                line(index == 0, &name, about, found.missing, found.set_at, actions.unwrap_or_default(), theme)
+            })
+            .collect();
+        let removed: Vec<_> = view.vaults.services.iter().filter(|v| v.removed && mine(&v.project)).collect();
+        div()
             .flex()
             .flex_col()
-            .gap_3()
-            .child(heading("By service", None));
-        if services.is_empty() {
-            return section
-                .child(
+            .gap_4()
+            .child(page_title("Secrets", add, self.owner, cx))
+            .when(shut, |el| el.child(locked(theme)))
+            .child(if rows.is_empty() { none_listed(theme) } else { list(theme).children(rows).into_any_element() })
+            .when(!removed.is_empty(), |el| {
+                let rows = removed.into_iter().enumerate().map(|(index, vault)| {
+                    let (this, app) = (cx.entity().downgrade(), vault.service.clone());
+                    let delete = sets.then(|| {
+                        confirm(
+                            format!("forget-{app}"),
+                            "Delete",
+                            format!("Delete {app}'s secrets?"),
+                            "They can't be brought back.",
+                            self.pending,
+                            theme,
+                            move |cx| {
+                                let app = app.clone();
+                                let _ = this.update(cx, |this, cx| {
+                                    this.act(cx, async move |api| api.forget_service_vault(&app).await.map(Done::View))
+                                });
+                            },
+                        )
+                    });
                     div()
                         .flex()
-                        .flex_wrap()
-                        .gap_x_1()
+                        .items_center()
+                        .gap_3()
+                        .px_4()
+                        .min_h(px(48.))
                         .text_size(px(14.))
-                        .text_color(theme.mist)
-                        .child("No service uses secrets yet. List names under")
-                        .child(code("secrets", theme))
-                        .child("in the deploy file, and the service gets each one as an environment variable."),
-                )
-                .into_any_element();
-        }
-        let mut rows = list(theme);
-        for (i, vault) in services.into_iter().enumerate() {
-            let (text, tone) = summary(vault, theme);
-            let app = vault.service.clone();
-            let sets = crate::launch::may_in("secrets", vault.project.as_deref(), cx);
-            let action = if vault.removed && !sets {
-                div().into_any_element()
-            } else if vault.removed {
-                let this = cx.entity().downgrade();
-                let count = vault.own.len();
-                let description = format!(
-                    "Its {} deleted for good. If you add {} back, you'll need to set them again.",
-                    if count == 1 {
-                        "secret is".to_owned()
-                    } else {
-                        format!("{count} secrets are")
-                    },
-                    vault.service
-                );
-                dialog::confirm_button(
-                    format!("forget-{app}"),
-                    "Delete its vault",
-                    format!("Delete {app}'s vault?"),
-                    description,
-                    self.pending,
-                    theme,
-                    move |cx| {
-                        let app = app.clone();
-                        let _ = this.update(cx, |this, cx| {
-                            this.act(cx, async move |api| {
-                                api.forget_service_vault(&app).await.map(Done::View)
-                            })
-                        });
-                    },
-                )
-            } else {
-                let go = self.go.clone();
-                button(
-                    SharedString::from(format!("open-{app}")),
-                    "",
-                    Variant::Ghost,
-                    Size::Small,
-                    theme,
-                )
-                .text_color(theme.mist)
-                .child("Open")
-                .child(icon("chevron-right").size(px(11.)).text_color(theme.mist))
-                .on_click(move |_, _, cx| go(Route::Item(app.clone()), cx))
-                .into_any_element()
-            };
-            rows = rows.child(
-                row(i == 0, theme)
-                    .child(
-                        div()
-                            .min_w_0()
-                            .flex_1()
-                            .child(
-                                div()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .child(vault.service.clone()),
-                            )
-                            .child(div().text_size(px(14.)).text_color(tone).child(text)),
-                    )
-                    .child(action),
-            );
-        }
-        section.child(rows).into_any_element()
+                        .when(index > 0, |el| el.border_t_1().border_color(theme.foreground.alpha(0.1)))
+                        .child(div().flex_1().min_w_0().truncate().font_weight(FontWeight::MEDIUM).child(vault.service.clone()))
+                        .child(div().text_color(theme.mist).child(vault.own.len().to_string()))
+                        .children(delete)
+                });
+                let rows = list(theme).children(rows.collect::<Vec<_>>());
+                el.child(div().flex().flex_col().gap_3().pt_4().child(heading("Removed services", None)).child(rows))
+            })
+            .into_any_element()
     }
+
+    fn actions(
+        &self,
+        name: &str,
+        target: Target,
+        found: &Found,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let (live, secret, place, users) = (self.live.clone(), name.to_owned(), target.clone(), found.users.clone());
+        let key = match &target {
+            Target::Service(app) => format!("{app}-{name}"),
+            _ => name.to_owned(),
+        };
+        let set = set_button(format!("set-{key}"), found.missing, theme)
+            .on_click(move |_, _, cx| ask(place.clone(), Some(secret.clone()), users.clone(), &live, cx))
+            .into_any_element();
+        if found.missing {
+            return vec![set];
+        }
+        let about = match (found.users.is_empty(), &target) {
+            (true, Target::Shared) => "No service here uses it.",
+            (true, _) => "Nothing uses it.",
+            (false, Target::Shared) => "Services that use it can't be deployed again until it's set.",
+            (false, _) => "Services use the shared value, or can't be deployed again until it's set.",
+        };
+        let (this, secret) = (cx.entity().downgrade(), name.to_owned());
+        let delete = delete_button(format!("delete-{key}"), name, about, self.pending, theme, move |cx| {
+            let (target, name) = (target.clone(), secret.clone());
+            let _ = this.update(cx, |this, cx| {
+                this.act(cx, async move |api| match &target {
+                    Target::Service(app) => api.delete_service_secret(app, &name).await.map(Done::View),
+                    Target::Project(project) => api.delete_project_secret(project, &name).await.map(Done::View),
+                    Target::Shared => delete_shared(&api, &name).await.map(|_| Done::Refresh),
+                })
+            });
+        });
+        vec![set, delete]
+    }
+
+    fn shared(&self, view: &Deployment, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let sets = admin(cx);
+        let live = self.live.clone();
+        let add = sets.then(|| {
+            add_button("add-shared", theme)
+                .on_click(move |_, _, cx| ask(Target::Shared, None, Vec::new(), &live, cx))
+                .into_any_element()
+        });
+        let rows: Vec<_> = view
+            .vaults
+            .shared
+            .iter()
+            .enumerate()
+            .map(|(index, secret)| {
+                let uses = |v: &&api::ServiceVault| {
+                    v.needs.iter().any(|n| n.name == secret.name && matches!(n.from.as_deref(), Some("server" | "shared")))
+                };
+                let users: Vec<String> = view.vaults.services.iter().filter(uses).map(|v| v.service.clone()).collect();
+                let used = if users.is_empty() { "Not used".to_owned() } else { users.join(", ") };
+                let found = Found { users, missing: false, set_at: Some(secret.updated_at) };
+                let actions = if sets { self.actions(&secret.name, Target::Shared, &found, theme, cx) } else { Vec::new() };
+                line(index == 0, &secret.name, used, false, found.set_at, actions, theme)
+            })
+            .collect();
+        div()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .child(page_title("Shared", add, self.owner, cx))
+            .when(view.vaults.locked, |el| el.child(locked(theme)))
+            .child(if rows.is_empty() {
+                hint("Nothing shared yet.", theme).into_any_element()
+            } else {
+                list(theme).children(rows).into_any_element()
+            })
+            .into_any_element()
+    }
+}
+
+/// Narrow windows already have the title at the top.
+fn page_title(title: &'static str, action: Option<AnyElement>, owner: EntityId, cx: &gpui::App) -> impl IntoElement {
+    div()
+        .flex()
+        .items_center()
+        .gap_3()
+        .when(!sidebar::stacked(owner, cx), |el| {
+            el.child(
+                div()
+                    .font_family(DISPLAY)
+                    .font_weight(FontWeight::EXTRA_BOLD)
+                    .text_size(px(30.))
+                    .line_height(px(38.))
+                    .child(title),
+            )
+        })
+        .child(div().flex_1())
+        .children(action)
 }
 
 impl Render for SecretsPage {
@@ -823,95 +778,81 @@ impl Render for SecretsPage {
         let Some(view) = self.live.read(cx).view.clone() else {
             return div().into_any_element();
         };
-        let live = self.live.clone();
-        let sets = crate::launch::admin(cx);
-        let add = button(
-            "add-shared",
-            "Add a shared secret",
-            Variant::Ghost,
-            Size::Small,
-            &theme,
-        )
-        .text_color(theme.mist)
-        .on_click(move |_, _, cx| {
-            let live = live.clone();
-            let view = cx.new(|cx| SecretDialog::new(Target::Shared, None, Vec::new(), live, cx));
-            dialog::show(view, cx);
-        });
-        let mut shared = div()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .child(heading("Shared", sets.then(|| add.into_any_element())));
-        if view.vaults.shared.is_empty() {
-            shared = shared.child(hint("Nothing shared yet.", &theme));
-        } else {
-            let mut rows = list(&theme);
-            for (i, secret) in view.vaults.shared.iter().enumerate() {
-                let users: Vec<String> = view
-                    .vaults
-                    .services
-                    .iter()
-                    .filter(|v| {
-                        v.needs
-                            .iter()
-                            .any(|n| n.name == secret.name && n.from.as_deref() == Some("server"))
-                    })
-                    .map(|v| v.service.clone())
-                    .collect();
-                rows = rows.child(
-                    row(i == 0, &theme)
-                        .child(icon("key").size(px(13.)).text_color(theme.mist))
-                        .child(
-                            div()
-                                .min_w_0()
-                                .flex_1()
-                                .child(
-                                    div()
-                                        .font_family(MONO)
-                                        .text_size(px(14.))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .child(secret.name.clone()),
-                                )
-                                .child(hint(
-                                    format!(
-                                        "Set {} · {}",
-                                        ago(Some(secret.updated_at)),
-                                        if users.is_empty() {
-                                            "not used here".into()
-                                        } else {
-                                            format!("used by {}", users.join(", "))
-                                        }
-                                    ),
-                                    &theme,
-                                )),
-                        ),
-                );
-            }
-            shared = shared.child(rows);
-        }
-        shared = shared.when(sets, |el| {
-            el.child(hint(
-                "Change or delete shared secrets in the Secrets app.",
-                &theme,
-            ))
-        });
+        let body = match self.at.clone() {
+            At::Everything => self.everything(&view, &theme),
+            At::Project(project) => self.project(&project, &view, &theme, cx),
+            At::Shared => self.shared(&view, &theme, cx),
+        };
         div()
             .flex()
             .flex_col()
-            .gap_8()
-            .child(hint("Each service has its own vault. When it needs a secret its vault doesn't have, it uses its project's vault and then the shared one. They're all encrypted and kept on every server in the cluster.", &theme))
-            .when(view.vaults.locked, |el| el.child(locked(&theme)))
-            .children(
-                view.vaults
-                    .projects
-                    .iter()
-                    .map(|vault| self.project(vault, &view, &theme, cx))
-                    .collect::<Vec<_>>(),
-            )
-            .child(self.services(&view, &theme, cx))
-            .child(shared)
+            .gap_4()
+            .when(self.at == At::Everything && view.vaults.locked, |el| el.child(locked(&theme)))
             .children(self.problem.clone().map(|p| problem(p, &theme)))
+            .child(body)
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use api::{Need, ProjectVault, ServiceVault, VaultedSecret};
+
+    use super::*;
+
+    fn vault(service: &str, project: Option<&str>, needs: &[(&str, Option<&str>)], own: &[&str]) -> ServiceVault {
+        let need = |(name, from): &(&str, Option<&str>)| Need {
+            name: name.to_string(),
+            from: from.map(str::to_owned),
+            vault: None,
+        };
+        ServiceVault {
+            service: service.into(),
+            project: project.map(str::to_owned),
+            needs: needs.iter().map(need).collect(),
+            own: own.iter().map(|n| VaultedSecret { name: n.to_string(), updated_at: 5 }).collect(),
+            removed: false,
+            locked: false,
+        }
+    }
+
+    #[test]
+    fn a_project_lists_each_secret_once_with_missing_ones_first() {
+        let vaults = DeployVaults {
+            services: vec![
+                vault("acme-api", Some("acme"), &[("KEY", Some("project")), ("TOKEN", None), ("DSN", Some("server"))], &[]),
+                vault("acme-worker", Some("acme"), &[("KEY", Some("service")), ("TOKEN", None)], &["KEY"]),
+                vault("other", None, &[("TOKEN", None)], &[]),
+            ],
+            projects: vec![ProjectVault {
+                project: "acme".into(),
+                own: vec![VaultedSecret { name: "KEY".into(), updated_at: 9 }],
+                removed: false,
+                locked: false,
+            }],
+            ..Default::default()
+        };
+        let found = secrets_of("acme", &vaults);
+        let names: Vec<_> = found.iter().map(|(name, place, _)| (name.as_str(), place.clone())).collect();
+        assert_eq!(
+            names,
+            [
+                ("TOKEN", Place::Project),
+                ("DSN", Place::Shared),
+                ("KEY", Place::Project),
+                ("KEY", Place::Service("acme-worker".into())),
+            ]
+        );
+        assert_eq!(found[0].2.users, ["acme-api", "acme-worker"]);
+        assert_eq!(found[2].2.set_at, Some(9));
+        assert_eq!(counts("acme", &vaults), (4, 1));
+        assert_eq!(secrets_of("", &vaults)[0].1, Place::Service("other".into()));
+    }
+
+    #[test]
+    fn shortens_a_service_only_after_its_project() {
+        assert_eq!(short("acme-api", "acme"), "api");
+        assert_eq!(short("acmeapi", "acme"), "acmeapi");
+        assert_eq!(short("api", ""), "api");
     }
 }

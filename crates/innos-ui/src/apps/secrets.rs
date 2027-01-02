@@ -11,7 +11,7 @@ use api::passwords::{Entry, Field, FieldKind, Kind, LockedVault};
 
 use super::{
     passwords::{KeyringPage, LockedPane, centered, form, gate},
-    vault::{self, Clip, Header, Value},
+    vault::{self, Clip, Content, Header, Scrolls, Value},
 };
 use crate::{
     apps::sidebar::{self, nav_item, split},
@@ -435,6 +435,7 @@ pub struct Secrets {
     lists: HashMap<String, Result<Vec<SecretSummary>, ApiError>>,
     /// The secret that's picked in the list, or a `waiting:` and the name of one that isn't set.
     picked: Option<String>,
+    scrolls: Scrolls,
     /// The secret whose value is showing, and the value once it's been read.
     shown: Option<(String, Option<Result<String, SharedString>>)>,
     deploys: Option<Deployment>,
@@ -511,6 +512,7 @@ impl Secrets {
             open: "personal".into(),
             lists: HashMap::new(),
             picked: None,
+            scrolls: Scrolls::default(),
             shown: None,
             deploys: None,
             search,
@@ -585,8 +587,9 @@ impl Secrets {
     fn pick(&mut self, id: Option<String>, cx: &mut Context<Self>) {
         self.picked = id;
         self.shown = None;
+        self.scrolls.page.set_offset(Default::default());
         let owner = cx.entity_id();
-        if !vault::side_by_side(owner, cx) {
+        if sidebar::stacked(owner, cx) {
             sidebar::to_top(owner, cx);
         }
         cx.notify();
@@ -687,6 +690,7 @@ impl Secrets {
             }
         });
         self.form = Some(Form { view: view.into(), showing, from_list, _dismissed: dismissed });
+        self.scrolls.page.set_offset(Default::default());
         sidebar::show(owner, title, cx);
         sidebar::to_top(owner, cx);
         cx.notify();
@@ -694,6 +698,7 @@ impl Secrets {
 
     fn close(&mut self, cx: &mut Context<Self>) {
         let Some(form) = self.form.take() else { return };
+        self.scrolls.page.set_offset(Default::default());
         let owner = cx.entity_id();
         if form.from_list {
             sidebar::back(owner, cx);
@@ -858,6 +863,7 @@ impl Secrets {
         self.opening = None;
         self.problem = None;
         self.picked = None;
+        self.scrolls.to_top();
         self.shown = None;
         self.locked.update(cx, |pane, cx| pane.select(&which, cx));
         cx.notify();
@@ -1087,7 +1093,7 @@ impl Secrets {
     /// The secrets in an open vault next to the one that's picked, like [`LockedPane`] does for entries.
     fn listed(
         &self,
-        header: gpui::Div,
+        header: Header,
         list: &[SecretSummary],
         note: Option<&'static str>,
         theme: &Theme,
@@ -1112,23 +1118,27 @@ impl Secrets {
             }
             shown.iter().find(|s| s.id == *picked).map(|secret| self.details(secret, theme, cx))
         });
-        let page = div().flex().flex_col().flex_grow(1.).gap_4();
-        let trouble = self.problem.clone().map(|p| problem(p, theme));
+        let trouble = self.problem.clone().map(|p| problem(p, theme).into_any_element());
         let details = match details {
             Some(details) if !wide => {
                 let name = self.name_of(&self.open, cx);
-                return page
+                let content = div()
+                    .flex()
+                    .flex_col()
+                    .gap_4()
                     .child(link("back", format!("‹ {name}"), theme).on_click(cx.listener(|this, _, _, cx| this.pick(None, cx))))
                     .children(trouble)
                     .child(details)
                     .into_any_element();
+                return vault::page(owner, None, None, Content::Page(content), &self.scrolls, theme, cx);
             }
             details => details,
         };
-        let page = page.child(header).children(trouble);
         if ids.is_empty() {
             let text = if needle.is_empty() { "No secrets yet." } else { "No secrets match." };
-            return page.child(centered(hint(text, theme).into_any_element())).children(note).into_any_element();
+            let empty = centered(hint(text, theme).into_any_element());
+            let content = div().flex().flex_col().flex_grow(1.).child(empty).children(note).into_any_element();
+            return vault::page(owner, Some(header), trouble, Content::Page(content), &self.scrolls, theme, cx);
         }
         let mut rows = div();
         let waiting = wanted.iter().map(|(name, services)| {
@@ -1160,7 +1170,8 @@ impl Secrets {
                     .on_click(cx.listener(move |this, _, _, cx| this.pick(Some(id.clone()), cx))),
             );
         }
-        page.child(vault::panes(owner, rows.children(note), details, theme, cx)).into_any_element()
+        let content = Content::List(rows.children(note), details);
+        vault::page(owner, Some(header), trouble, content, &self.scrolls, theme, cx)
     }
 
     fn vault(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
@@ -1202,24 +1213,21 @@ impl Secrets {
                 let people = self.people_button(title.clone(), members, theme, cx);
                 Header::new(cx.entity_id(), title, about, vec![people], cx)
             }
-        }
-        .render(theme);
-        let section = div().flex().flex_col().flex_grow(1.).gap_4();
-        let section = if view.exists && !view.unlocked {
-            section
-                .when(view.title.is_some(), |el| el.child(header))
-                .child(centered(self.locked(view.recovering.clone(), theme, cx)))
+        };
+        let (header, content) = if view.exists && !view.unlocked {
+            let gate = centered(self.locked(view.recovering.clone(), theme, cx));
+            (Some(header).filter(|_| view.title.is_some()), gate.into_any_element())
         } else {
             match self.lists.get(&self.open) {
-                Some(Ok(list)) => section.child({
+                Some(Ok(list)) => {
                     let note = status.protection.as_deref().and_then(protection);
-                    self.listed(header, list, note, theme, cx)
-                }),
-                Some(Err(error)) => section.child(header).child(problem(secret_text(error), theme)),
-                None => section.child(header),
+                    return self.listed(header, list, note, theme, cx);
+                }
+                Some(Err(error)) => (Some(header), problem(secret_text(error), theme).into_any_element()),
+                None => (Some(header), div().into_any_element()),
             }
         };
-        section.into_any_element()
+        vault::page(cx.entity_id(), header, None, Content::Page(content), &self.scrolls, theme, cx)
     }
 
     /// A vault in the sidebar, with how many secrets services are waiting for.
@@ -1288,7 +1296,10 @@ impl Render for Secrets {
             nav.push(self.nav(vault.which.clone(), title.into(), "vault", shared, &theme, cx));
         }
         let body = match &self.form {
-            Some(form) => centered(form.view.clone().into_any_element()).into_any_element(),
+            Some(form) => {
+                let form = centered(form.view.clone().into_any_element()).into_any_element();
+                vault::page(cx.entity_id(), None, None, Content::Page(form), &self.scrolls, &theme, cx)
+            }
             None => self.vault(&theme, cx),
         };
         div()

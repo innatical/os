@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::HashMap,
     time::Duration,
 };
 
@@ -14,7 +14,7 @@ use super::{
     map::{self, Facts, per_second},
     secrets::{self, Target},
     shared::{
-        AMBER, Busy, Container, Done, GREEN, Level, Live, RESTING, Shown, ago, amber_text, dot, families, gather,
+        AMBER, Busy, Container, Done, GREEN, Level, Live, RESTING, Shown, ago, amber_text, dot, families, fitted, gather,
         glyph, health, heading, hint, last_good, level_dot, level_text, list, members, red_text, release_mark,
         releases, short_name, since, tag, ticks, title, took, touches, totals, trouble, version, worst,
     },
@@ -218,11 +218,20 @@ impl ProjectPage {
             })
             .children(switch)
             .child(div().flex_1())
+            .child({
+                let (go, project) = (self.go.clone(), self.name.clone());
+                let (count, missing) = secrets::counts(&self.name, &view.vaults);
+                let ink = if missing > 0 { Color::hex(AMBER) } else { theme.foreground };
+                button("secrets", "", Variant::Outline, Size::Small, theme)
+                    .child(icon("key").size(px(12.)).text_color(ink))
+                    .child("Secrets")
+                    .when(count > 0, |el| el.child(div().text_color(theme.mist).child(count.to_string())))
+                    .on_click(move |_, _, cx| go(Route::Vault(project.clone()), cx))
+            })
             .children(operates.then(|| {
-                button("restart-all", "", Variant::Ghost, Size::Small, theme)
-                    .text_color(theme.mist)
+                button("restart-all", "", Variant::Outline, Size::Small, theme)
                     .disabled(self.pending)
-                    .child(icon("rotate-right").size(px(12.)).text_color(theme.mist))
+                    .child(icon("rotate-right").size(px(12.)).text_color(theme.foreground))
                     .child("Restart all")
                     .when(!self.pending, |el| {
                         el.on_click(cx.listener(move |this, _, _, cx| {
@@ -486,14 +495,14 @@ impl ProjectPage {
                 .when(!narrow, |el| el.child(cell(72.).text_right().child("Memory"))),
         );
         let hover = theme.hover;
-        for item in items {
+        for (index, item) in items.iter().enumerate() {
             let level = health(item, view).0;
             let sum = totals(self.stats.get(&item.name).into_iter().flatten());
             let load = self.loads.get(&item.name);
             let share = load.map(failing);
             let (go, target) = (self.go.clone(), item.name.clone());
             table = table.child(
-                div()
+                fitted(div(), false, index + 1 == items.len())
                     .id(SharedString::from(format!("row-{}", item.name)))
                     .flex()
                     .items_center()
@@ -551,13 +560,13 @@ impl ProjectPage {
             return section.child(hint("None yet", theme)).into_any_element();
         }
         let live = history.iter().find(|r| r.status == "done").map(|r| r.id);
-        let shown = if self.all { history.len() } else { DEPLOYS };
+        let shown = if self.all { history.len() } else { DEPLOYS.min(history.len()) };
         let mut rows = list(theme).overflow_hidden().text_size(px(14.));
         for (index, release) in history.iter().take(shown).enumerate() {
             let id = release.id;
             let open = self.open == Some(id);
             let hover = theme.hover;
-            let head = div()
+            let head = fitted(div(), index == 0, index + 1 == shown && !open)
                 .id(SharedString::from(format!("deploy-{id}")))
                 .flex()
                 .items_center()
@@ -578,8 +587,7 @@ impl ProjectPage {
             }
         }
         let more = (history.len() > shown).then(|| {
-            button("all-deploys", format!("Show all {}", history.len()), Variant::Ghost, Size::Small, theme)
-                .text_color(theme.mist)
+            button("all-deploys", format!("Show all {}", history.len()), Variant::Outline, Size::Small, theme)
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.all = true;
                     cx.notify();
@@ -647,6 +655,7 @@ impl ProjectPage {
             return None;
         }
         let mut rows = list(theme).overflow_hidden().text_size(px(14.));
+        let count = found.len();
         for (index, (domain, item)) in found.into_iter().enumerate() {
             let issuing = view.activity.as_ref().and_then(|a| a.issuing.get(domain.host()));
             let failed = issuing.filter(|i| i.state == "failed");
@@ -676,7 +685,7 @@ impl ProjectPage {
             };
             let url = format!("https://{}", domain.domain);
             rows = rows.child(
-                div()
+                fitted(div(), index == 0, index + 1 == count)
                     .id(SharedString::from(format!("domain-{}", domain.domain)))
                     .px_4()
                     .py(px(11.))
@@ -698,75 +707,6 @@ impl ProjectPage {
             );
         }
         Some(div().flex().flex_col().gap_3().child(heading("Domains", None)).child(rows).into_any_element())
-    }
-
-    fn secrets(&self, view: &Deployment, items: &[&DeployedItem], theme: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let mut found: BTreeMap<String, (Vec<String>, Option<String>, bool)> = BTreeMap::new();
-        for vault in &view.vaults.services {
-            let Some(item) = items.iter().find(|i| i.name == vault.service) else { continue };
-            for need in &vault.needs {
-                let entry = found.entry(need.name.clone()).or_default();
-                entry.0.push(short_name(item));
-                entry.1 = entry.1.take().or(need.from.clone());
-                entry.2 |= need.from.is_none();
-            }
-        }
-        if let Some(vault) = view.vaults.projects.iter().find(|p| Some(p.project.as_str()) == self.project()) {
-            for secret in &vault.own {
-                found.entry(secret.name.clone()).or_default().1.get_or_insert_with(|| "project".into());
-            }
-        }
-        if found.is_empty() {
-            return None;
-        }
-        let sets = may_in("secrets", self.project(), cx);
-        let add = self.project().filter(|_| sets).map(|project| {
-            let (live, target) = (self.live.clone(), Target::Project(project.to_owned()));
-            sidebar::heading_button("add-secret", "plus", theme)
-                .on_click(move |_, _, cx| secrets::ask(target.clone(), None, Vec::new(), &live, cx))
-                .into_any_element()
-        });
-        let mut rows = list(theme).overflow_hidden().text_size(px(14.));
-        for (index, (name, (used, from, missing))) in found.into_iter().enumerate() {
-            let changes = sets && !name.contains('/') && (missing || from.as_deref() == Some("project"));
-            let first = items.iter().find(|i| used.first() == Some(&short_name(i))).map_or("", |i| i.name.as_str());
-            let (live, target, secret) = (self.live.clone(), self.vault(first), name.clone());
-            let used_by = self.users(view, items, &name);
-            let unused = used.is_empty();
-            rows = rows.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .px_4()
-                    .min_h(px(44.))
-                    .when(index > 0, |el| el.border_t_1().border_color(theme.foreground.alpha(0.1)))
-                    .child(icon("key").size(px(12.)).flex_none().text_color(if missing { Color::hex(AMBER) } else { theme.mist }))
-                    .child(div().min_w_0().truncate().font_family(MONO).text_size(px(13.)).child(name.clone()))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_color(theme.mist)
-                            .child(if unused { "not used".to_owned() } else { used.join(", ") }),
-                    )
-                    .children(changes.then(|| {
-                        button(
-                            SharedString::from(format!("secret-{name}")),
-                            if missing { "Set" } else { "Replace" },
-                            if missing { Variant::Primary } else { Variant::Ghost },
-                            Size::Small,
-                            theme,
-                        )
-                        .when(!missing, |el| el.text_color(theme.mist))
-                        .on_click(move |_, _, cx| {
-                            secrets::ask(target.clone(), Some(secret.clone()), used_by.clone(), &live, cx)
-                        })
-                    })),
-            );
-        }
-        Some(div().flex().flex_col().gap_3().child(heading("Secrets", add)).child(rows).into_any_element())
     }
 
     fn jobs(&self, view: &Deployment, theme: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -824,8 +764,7 @@ impl ProjectPage {
                             .child(div().flex_1().min_w_0().truncate().text_color(theme.mist).child(when))
                             .children(mark)
                             .children(runs.then(|| {
-                                button(SharedString::from(format!("run-{name}")), "Run", Variant::Ghost, Size::Small, theme)
-                                    .text_color(theme.mist)
+                                button(SharedString::from(format!("run-{name}")), "Run", Variant::Outline, Size::Small, theme)
                                     .disabled(self.pending || going)
                                     .when(!self.pending && !going, |el| {
                                         el.on_click(cx.listener(move |this, _, _, cx| {
@@ -912,7 +851,6 @@ impl Render for ProjectPage {
         let opened = self.open.and_then(|id| history.iter().copied().find(|r| r.id == id));
         let side: Vec<AnyElement> = [
             self.domains(&view, &items, &theme),
-            self.secrets(&view, &items, &theme, cx),
             self.jobs(&view, &theme, cx),
         ]
         .into_iter()

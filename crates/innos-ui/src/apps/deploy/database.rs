@@ -15,7 +15,7 @@ use super::{
     logs::Logs,
     shared::{
         AMBER, Busy, Container, Done, GREEN, Level, Live, RED, RESTING, Shown, ago, amber_text, card, dot,
-        engine_name, facts, gather, heading, health, hint, level_dot, level_text, list, loading, red_text,
+        engine_name, facts, fitted, gather, heading, health, hint, level_dot, level_text, list, loading, red_text,
         row, server_state, short_name, steps, totals,
     },
 };
@@ -794,16 +794,15 @@ impl DatabasePage {
                                 button(
                                     SharedString::from(format!("switch-{}", server.id)),
                                     "",
-                                    Variant::Ghost,
+                                    Variant::Outline,
                                     Size::Small,
                                     theme,
                                 )
-                                .text_color(theme.mist)
                                 .disabled(self.pending)
                                 .child(
                                     icon("arrow-right-arrow-left")
                                         .size(px(12.))
-                                        .text_color(theme.mist),
+                                        .text_color(theme.foreground),
                                 )
                                 .child("Switch writes here")
                                 .when(!self.pending, |el| {
@@ -822,9 +821,9 @@ impl DatabasePage {
         }
         section
             .child(if wants_standby {
-                hint("Every change reaches the standby as it happens. Switching on purpose pauses writes for a few seconds.", theme).into_any_element()
+                hint("Switching pauses writes for a few seconds.", theme).into_any_element()
             } else {
-                div().flex().flex_wrap().gap_x_1().text_size(px(14.)).text_color(theme.mist).child("Set").child(super::shared::code("copies = 2", theme)).child("in the deploy file for a standby on another server that takes over if this one goes down.").into_any_element()
+                div().flex().flex_wrap().gap_x_1().text_size(px(14.)).text_color(theme.mist).child("Set").child(super::shared::code("copies = 2", theme)).child("for a standby that takes over.").into_any_element()
             })
             .into_any_element()
     }
@@ -852,6 +851,9 @@ impl DatabasePage {
         } else {
             "DATABASE_URL"
         };
+        let reads = db.reads.as_ref().filter(|_| item.copies > 1).map(|at| ("DATABASE_READ_URL".to_owned(), at.to_string()));
+        let pool = db.pool.as_ref().map(|at| ("DATABASE_POOL_URL".to_owned(), at.to_string()));
+        let extra: Vec<_> = reads.into_iter().chain(pool).collect();
         let used = if db.used_by.is_empty() {
             div()
                 .flex()
@@ -863,18 +865,16 @@ impl DatabasePage {
                     format!("databases = [\"{}\"]", item.name),
                     theme,
                 ))
-                .child("to a service in the deploy file and it gets")
+                .child("to a service to give it")
                 .child(super::shared::code(variable, theme))
-                .child("by itself.")
         } else {
             let mut line = div()
                 .flex()
                 .flex_wrap()
                 .gap_x_1()
                 .text_size(px(14.))
-                .child("Services that list it get")
                 .child(super::shared::code(variable, theme))
-                .child("by themselves:");
+                .child("in");
             for (i, name) in db.used_by.iter().enumerate() {
                 let go = self.go.clone();
                 let target = name.clone();
@@ -887,7 +887,7 @@ impl DatabasePage {
                         .on_click(move |_, _, cx| go(Route::Item(target.clone()), cx))
                         .child(format!(
                             "{name}{}",
-                            if i + 1 < db.used_by.len() { "," } else { "." }
+                            if i + 1 < db.used_by.len() { "," } else { "" }
                         )),
                 );
             }
@@ -934,13 +934,7 @@ impl DatabasePage {
                             })
                     })),
             )
-            .child(hint(format!("It points at whichever server runs {}, so nothing needs changing when it moves. The password lives in {}'s vault.", item.name, item.name), theme))
-            .children(db.reads.as_ref().filter(|_| item.copies > 1).map(|reads| {
-                hint(format!("Services also get DATABASE_READ_URL, which reads from the standby at {reads}. It can be slightly behind."), theme)
-            }))
-            .children(db.pool.as_ref().map(|pool| {
-                hint(format!("Services also get DATABASE_POOL_URL, which shares connections at {pool}. Migrations still need the normal address."), theme)
-            }))
+            .children((!extra.is_empty()).then(|| facts(extra, 2, theme)))
             .into_any_element()
     }
 
@@ -1508,7 +1502,7 @@ impl DatabasePage {
                     };
                     let text = format!("{verb} \"{}\"{tail}", key.name);
                     rows = rows.child(
-                        div()
+                        fitted(div(), i == 0, i + 1 == keys.len())
                             .id(SharedString::from(format!("key-{}", key.name)))
                             .flex()
                             .items_center()
@@ -1645,7 +1639,7 @@ impl DatabasePage {
             return Some(section.child(loading("rewind-loading", theme)).into_any_element());
         };
         let Some(range) = range else {
-            return Some(section.child(hint(format!("Every change is kept from the first backup on. Once {} has one, you can go back to any second since.", item.name), theme)).into_any_element());
+            return Some(section.child(hint("Available after the first backup.", theme)).into_any_element());
         };
         let at = now() as i64;
         let chosen = parse_local(self.moment.read(cx).value());
@@ -1800,8 +1794,7 @@ impl DatabasePage {
                 .items_center()
                 .gap_3()
                 .child(
-                    button("rewind", label, Variant::Ghost, Size::Small, theme)
-                        .text_color(theme.mist)
+                    button("rewind", label, Variant::Outline, Size::Small, theme)
                         .disabled(!valid || self.pending || self.rewinding)
                         .when(valid && !self.pending && !self.rewinding, |el| {
                             el.on_click(move |_, _, cx| {
@@ -1829,13 +1822,13 @@ impl DatabasePage {
                 )
                 .when(self.rewinding, |el| {
                     el.child(hint(
-                        "Going back now. It's back once the copy is running.",
+                        "Going back now…",
                         theme,
                     ))
                 }),
         );
         section = section
-            .child(hint(format!("Every change {kept} is kept, so you can pick any second, like just before a bad migration."), theme).mt(px(-8.)))
+            .child(hint(format!("Any second {kept}."), theme).mt(px(-8.)))
             .child(bar)
             .child(div().mt(px(-12.)).flex().justify_between().text_size(px(12.)).text_color(theme.mist).child(when(range.from * 1000)).child("Now"))
             .child(panel);
@@ -1873,11 +1866,10 @@ impl DatabasePage {
             button(
                 "back-up-db",
                 "Back up now",
-                Variant::Ghost,
+                Variant::Outline,
                 Size::Small,
                 theme,
             )
-            .text_color(theme.mist)
             .disabled(self.pending || writer.is_none())
             .when(!self.pending && writer.is_some(), |el| {
                 el.on_click(cx.listener(move |this, _, _, cx| {
@@ -1925,7 +1917,7 @@ impl DatabasePage {
                     } else {
                         "It stops for a moment and goes back to this copy. What's there now is backed up first."
                     };
-                    dialog::confirm_button(
+                    super::shared::confirm(
                         format!("restore-{}", backup.id),
                         "Restore",
                         format!(
@@ -1991,7 +1983,7 @@ impl DatabasePage {
             section = section.child(rows);
         } else if backups.is_some() {
             section = section.child(hint(
-                "No backups yet. One is taken every night, or back it up now.",
+                "None yet. One is taken every night.",
                 theme,
             ));
         } else {
@@ -2000,18 +1992,6 @@ impl DatabasePage {
                 None => loading("backups-loading", theme),
             });
         }
-        let tool = if item.database.as_ref().is_some_and(|d| d.engine == "redis") {
-            "a Redis snapshot"
-        } else {
-            "the database's own tools"
-        };
-        section = section.child(hint(
-            format!(
-                "Backups use {tool}, so {} keeps running while they're taken.",
-                item.name
-            ),
-            theme,
-        ));
         page.child(section).into_any_element()
     }
 }

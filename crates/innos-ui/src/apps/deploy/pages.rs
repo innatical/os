@@ -1,28 +1,34 @@
+use std::{collections::HashMap, time::Duration};
+
 use api::{DeployOrigin, DeployPlan, DeploySource, Deployment};
 use gpui::{
     AnyElement, Context, Entity, EntityId, FontWeight, InteractiveElement, IntoElement, ParentElement, Render,
-    SharedString, StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
+    SharedString, StatefulInteractiveElement, Styled, Task, Window, div, prelude::FluentBuilder, px,
 };
 
 use super::{
     Act, Go, Route,
     project::release_line,
+    servers::{self, Reading},
     shared::{
-        Busy, Done, Level, Live, ago, card, dot, facts, families, heading, hint, level_dot, level_text, list, members,
-        red_text, releases, row, short, short_name, since, steps, title, trouble, worst,
+        Busy, Done, Level, Live, RESTING, Shown, ago, card, confirm, dot, facts, families, fitted, heading, hint,
+        level_dot, level_text, list, members, red_text, releases, row, short, short_name, since, steps, title, trouble,
+        worst,
     },
 };
 use crate::{
     MONO,
     apps::sidebar,
-    dialog,
     jobs::spinner,
     parts::{problem, tabular},
+    session::Session,
     theme::Theme,
     widgets::{Disable, Size, Variant, button, icon, switch},
 };
 
 const RECENT: usize = 8;
+/// The space around the page, besides the sidebar.
+const AROUND: f32 = 64.;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Page {
@@ -38,8 +44,17 @@ pub struct Pages {
     on_upload: Act,
     owner: EntityId,
     pub page: Page,
+    readings: Option<HashMap<String, Reading>>,
+    shown: bool,
     pending: bool,
     problem: Option<SharedString>,
+    _poll: Task<()>,
+}
+
+impl Shown for Pages {
+    fn show(&mut self, shown: bool, _: &mut Context<Self>) {
+        self.shown = shown;
+    }
 }
 
 impl Busy for Pages {
@@ -65,7 +80,45 @@ fn repo_name(url: &str) -> String {
 impl Pages {
     pub fn new(live: Entity<Live>, go: Go, on_git: Act, on_upload: Act, owner: EntityId, cx: &mut Context<Self>) -> Self {
         cx.observe(&live, |_, _, cx| cx.notify()).detach();
-        Self { live, go, on_git, on_upload, owner, page: Page::Overview, pending: false, problem: None }
+        let poll = cx.spawn(async move |this, cx| {
+            loop {
+                let Ok((api, servers)) = this.update(cx, |this, cx| {
+                    let view = this.live.read(cx).view.as_ref().filter(|_| this.shown && this.page == Page::Overview);
+                    let servers = view.map(|view| {
+                        view.traffic.entries.iter().filter(|e| e.up).map(|e| e.id.clone()).collect::<Vec<_>>()
+                    });
+                    (cx.global::<Session>().api.clone(), servers)
+                }) else {
+                    break;
+                };
+                let Some(servers) = servers else {
+                    crate::poll::wait(RESTING, cx).await;
+                    continue;
+                };
+                let readings = servers::read(&api, &servers).await;
+                let done = this.update(cx, |this, cx| {
+                    this.readings = Some(readings);
+                    cx.notify();
+                });
+                if done.is_err() {
+                    break;
+                }
+                crate::poll::wait(Duration::from_secs(10), cx).await;
+            }
+        });
+        Self {
+            live,
+            go,
+            on_git,
+            on_upload,
+            owner,
+            page: Page::Overview,
+            readings: None,
+            shown: true,
+            pending: false,
+            problem: None,
+            _poll: poll,
+        }
     }
 
     fn pull(&mut self, cx: &mut Context<Self>) {
@@ -170,8 +223,7 @@ impl Pages {
                                 .flex()
                                 .gap_2()
                                 .child(
-                                    button("skip", "Skip", Variant::Ghost, Size::Small, theme)
-                                        .text_color(theme.mist)
+                                    button("skip", "Skip", Variant::Outline, Size::Small, theme)
                                         .disabled(self.pending)
                                         .when(!self.pending, |el| {
                                             el.on_click(cx.listener(|this, _, _, cx| {
@@ -314,8 +366,11 @@ impl Pages {
                 .when(!narrow, |el| el.child(cell(130.).pl_4().child("Environments"))),
         );
         let hover = theme.hover;
-        for family in families(view) {
+        let found = families(view);
+        let count = found.len();
+        for (index, family) in found.into_iter().enumerate() {
             let items: Vec<_> = family.environments.iter().flat_map(|(_, p)| members(view, p)).collect();
+            let last_row = index + 1 == count && items.iter().all(|item| trouble(item, view).is_none());
             let production = members(view, &family.name);
             let level = worst(&items, view);
             let last = releases(view, &family.name).into_iter().next();
@@ -324,7 +379,7 @@ impl Pages {
             let others: Vec<String> = family.environments.iter().skip(1).map(|(name, _)| name.clone()).collect();
             let (go, target) = (self.go.clone(), family.name.clone());
             table = table.child(
-                div()
+                fitted(div(), false, last_row)
                     .id(SharedString::from(format!("project-{}", family.name)))
                     .flex()
                     .items_center()
@@ -420,6 +475,8 @@ impl Pages {
                 false => a.rolling.values().cloned().collect(),
             })
             .unwrap_or_default();
+        let side = if sidebar::stacked(self.owner, cx) { 0. } else { sidebar::width(self.owner, "deploy", cx) };
+        let room = sidebar::window_width(self.owner, cx) - side - AROUND;
         let mut page = div()
             .flex()
             .flex_col()
@@ -427,6 +484,7 @@ impl Pages {
             .children(self.problem.clone().map(|p| problem(p, theme)))
             .children(self.held(view, theme, cx))
             .children(self.waiting(view, theme, cx))
+            .children(servers::draw(view, self.readings.as_ref(), room, &self.go, theme))
             .child(if view.items.is_empty() {
                 hint("The deploy file doesn't list any services yet.", theme).into_any_element()
             } else {
@@ -492,7 +550,6 @@ impl Pages {
             .flex()
             .flex_col()
             .gap_4()
-            .child(top)
             .children(self.problem.clone().map(|p| problem(p, theme)));
         if let Some(DeploySource::Git { url, branch, path, access, .. }) = &view.source {
             let access_name = match access.as_str() {
@@ -557,26 +614,24 @@ impl Pages {
         let mut actions = div().flex().flex_wrap().gap_2().child(
             button(
                 "change-git",
-                if git { "Change repository" } else { "Deploy from git instead" },
-                Variant::Ghost,
+                if git { "Change repository" } else { "Deploy from git" },
+                Variant::Outline,
                 Size::Small,
                 theme,
             )
-            .text_color(theme.mist)
             .on_click(move |_, _, cx| on_git(cx)),
         );
         if git {
             actions = actions
                 .child(
-                    button("upload-instead", "Upload a file instead", Variant::Ghost, Size::Small, theme)
-                        .text_color(theme.mist)
+                    button("upload-instead", "Upload a file", Variant::Outline, Size::Small, theme)
                         .on_click(move |_, _, cx| on_upload_too(cx)),
                 )
-                .child(dialog::confirm_button(
+                .child(confirm(
                     "disconnect",
-                    "Disconnect the repository",
+                    "Disconnect",
                     "Disconnect the repository?",
-                    "Everything keeps running as it is. New commits stop deploying until you connect again.",
+                    "Services keep running, but new commits don't deploy.",
                     self.pending,
                     theme,
                     move |cx| {
@@ -589,7 +644,12 @@ impl Pages {
                     },
                 ));
         }
-        section = section.when(deploys, |el| el.child(actions));
+        if deploys && git {
+            section = section.child(actions);
+        } else if deploys {
+            top = top.child(actions);
+        }
+        section = div().flex().flex_col().gap_4().child(top).child(section);
         let mut page = div().flex().flex_col().gap_8().child(section);
         if let Some(file) = &view.file {
             page = page.child(
@@ -626,7 +686,7 @@ impl Pages {
                     .flex()
                     .items_start()
                     .gap_4()
-                    .child(about("Approve each commit", "New commits wait on Overview until someone deploys them."))
+                    .child(about("Approve each commit", "New commits wait on Overview."))
                     .child(switch("approve-switch", approve, self.pending, theme).when(!self.pending, |el| {
                         el.on_click(cx.listener(move |this, _, _, cx| {
                             this.act(cx, async move |api| api.deploy_settings(!approve).await.map(Done::View))
@@ -641,13 +701,13 @@ impl Pages {
                     .gap_4()
                     .child(about(
                         "Stop deploying",
-                        "Services keep running, but the cluster stops installing, moving and restoring them.",
+                        "Services keep running without the cluster looking after them.",
                     ))
-                    .child(dialog::confirm_button(
+                    .child(confirm(
                         "stop-deploying",
-                        "Stop deploying",
+                        "Stop",
                         "Stop deploying?",
-                        "Your services keep running where they are. The cluster stops installing, moving and restoring them for you. History and secrets are kept.",
+                        "Services keep running, but the cluster won't install, move or restore them. History and secrets are kept.",
                         self.pending,
                         theme,
                         move |cx| {
@@ -674,7 +734,8 @@ pub fn recent<'a>(
 ) -> AnyElement {
     let hover = theme.hover;
     let mut rows = list(theme).overflow_hidden().text_size(px(14.));
-    for (index, release) in history.into_iter().enumerate() {
+    let mut history = history.into_iter().enumerate().peekable();
+    while let Some((index, release)) = history.next() {
         let project = release.project.clone().unwrap_or_default();
         let live = releases(view, &project).into_iter().find(|r| r.status == "done").is_some_and(|r| r.id == release.id);
         let (go, id, target) = (go.clone(), release.id, project.clone());
@@ -690,7 +751,7 @@ pub fn recent<'a>(
                 .into_any_element(),
         );
         rows = rows.child(
-            div()
+            fitted(div(), index == 0, history.peek().is_none())
                 .id(SharedString::from(format!("recent-{id}")))
                 .flex()
                 .items_center()

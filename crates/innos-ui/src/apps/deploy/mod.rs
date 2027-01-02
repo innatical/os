@@ -6,6 +6,7 @@ mod map;
 mod pages;
 mod project;
 mod secrets;
+mod servers;
 mod shared;
 mod traffic;
 
@@ -53,6 +54,10 @@ pub enum Route {
     Settings,
     Item(String),
     Project(String),
+    /// A project's secrets.
+    Vault(String),
+    /// The secrets any service can use.
+    Shared,
     /// A project, with one of its deploys open.
     Release(String, i64),
 }
@@ -254,7 +259,7 @@ impl Render for GitDialog {
         dialog::card(576., &theme)
             .child(dialog::header(
                 "Deploy from a git repository",
-                "The cluster checks the branch every 5 minutes and deploys each new commit, or holds it for approval if you turn that on in Settings. Services with a build: section are built from the repository.",
+                "New commits on the branch deploy within 5 minutes.",
                 &theme,
             ))
             .child(div().flex().flex_col().gap_2().child(label("Repository")).child(self.url.clone()))
@@ -465,6 +470,8 @@ impl Deploy {
             Route::Secrets => "Secrets".to_owned(),
             Route::Settings => "Settings".to_owned(),
             Route::Item(name) => name.clone(),
+            Route::Vault(_) => "Secrets".to_owned(),
+            Route::Shared => "Shared".to_owned(),
             Route::Project(project) => {
                 self.live.read(cx).view.as_ref().map_or_else(|| project.clone(), |view| title(project, view))
             }
@@ -475,6 +482,7 @@ impl Deploy {
             self.items.leave(cx);
             self.databases.leave(cx);
             self.projects.leave(cx);
+            self.pages.update(cx, |pages, cx| pages.show(false, cx));
             if let Some(traffic) = &self.traffic {
                 traffic.update(cx, |page, cx| page.show(false, cx));
             }
@@ -563,7 +571,7 @@ impl Deploy {
         let owner = cx.entity_id();
         let current = !sidebar::listing(owner, cx)
             && match &self.route {
-                Route::Project(project) => family.has(project),
+                Route::Project(project) | Route::Vault(project) => family.has(project),
                 Route::Item(name) => view.items.iter().any(|i| &i.name == name && family.has(project_of(i))),
                 _ => false,
             };
@@ -664,7 +672,7 @@ impl Deploy {
         places
             .into_iter()
             .map(|(route, glyph, name, badge)| {
-                let current = self.route == route;
+                let current = self.route == route || (route == Route::Secrets && self.route == Route::Shared);
                 nav_item(cx.entity_id(), name, glyph, current, theme, cx)
                     .when(badge > 0, |el| el.child(shared::badge(badge)))
                     .on_click(cx.listener(move |this, _, _, cx| this.go(route.clone(), cx)))
@@ -697,7 +705,7 @@ impl Deploy {
         let rows = services.iter().enumerate().map(|(index, item)| {
             let level = health(item, view).0;
             let name = item.name.clone();
-            div()
+            shared::fitted(div(), index == 0, index + 1 == services.len())
                 .id(SharedString::from(format!("found-{}", item.name)))
                 .flex()
                 .items_center()
@@ -755,9 +763,8 @@ impl Deploy {
                         .font_weight(FontWeight::MEDIUM)
                         .child(name)
                         .child(
-                            button(id, "", Variant::Ghost, Size::Small, theme)
-                                .text_color(theme.mist)
-                                .child(icon("copy").size(px(12.)).text_color(theme.mist))
+                            button(id, "", Variant::Outline, Size::Small, theme)
+                                .child(icon("copy").size(px(12.)).text_color(theme.foreground))
                                 .child("Copy")
                                 .on_click(move |_, _, cx| {
                                     cx.write_to_clipboard(ClipboardItem::new_string(text.clone()))
@@ -838,6 +845,7 @@ impl Deploy {
         let owner = cx.entity_id();
         let page = |this: &mut Self, page: Page, cx: &mut Context<Self>| {
             this.pages.update(cx, |p, cx| {
+                p.show(true, cx);
                 if p.page != page {
                     p.page = page;
                     cx.notify();
@@ -871,22 +879,34 @@ impl Deploy {
                 page.update(cx, |page, cx| page.show(true, cx));
                 page.into()
             }
-            Route::Secrets => self
-                .secrets
-                .get_or_insert_with(|| cx.new(|cx| SecretsPage::new(live, go, cx)))
-                .clone()
-                .into(),
+            route @ (Route::Secrets | Route::Vault(_) | Route::Shared) => {
+                let at = match route {
+                    Route::Vault(project) => secrets::At::Project(project),
+                    Route::Shared => secrets::At::Shared,
+                    _ => secrets::At::Everything,
+                };
+                let page = self.secrets.get_or_insert_with(|| cx.new(|cx| SecretsPage::new(live, go, owner, cx))).clone();
+                page.update(cx, |page, cx| page.show(at, cx));
+                page.into()
+            }
             Route::Source => page(self, Page::Source, cx),
             Route::Settings => page(self, Page::Settings, cx),
             Route::Overview | Route::New | Route::Release(..) => page(self, Page::Overview, cx),
         }
     }
 
-    /// The way back from a service to its project.
+    /// The way back from a service or a project's secrets to the project, and from the shared ones to all of them.
     fn crumb(&self, view: &Deployment, theme: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let Route::Item(name) = &self.route else { return None };
-        let project = project_of(view.items.iter().find(|i| &i.name == name)?).to_owned();
-        let name = title(&project, view);
+        let back = match &self.route {
+            Route::Item(name) => Route::Project(project_of(view.items.iter().find(|i| &i.name == name)?).to_owned()),
+            Route::Vault(project) => Route::Project(project.clone()),
+            Route::Shared => Route::Secrets,
+            _ => return None,
+        };
+        let name = match &back {
+            Route::Project(project) => title(project, view),
+            _ => "Secrets".into(),
+        };
         Some(
             div()
                 .flex()
@@ -897,7 +917,7 @@ impl Deploy {
                         .text_color(theme.mist)
                         .child(icon("arrow-left").size(px(12.)).text_color(theme.mist))
                         .child(name)
-                        .on_click(cx.listener(move |this, _, _, cx| this.go(Route::Project(project.clone()), cx))),
+                        .on_click(cx.listener(move |this, _, _, cx| this.go(back.clone(), cx))),
                 )
                 .into_any_element(),
         )

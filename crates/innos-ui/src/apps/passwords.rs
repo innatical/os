@@ -19,7 +19,7 @@ use web_time::{Instant, SystemTime, UNIX_EPOCH};
 use super::{
     secrets::{Place, Secrets, Showing},
     sidebar,
-    vault::{self, Clip, Header, Trouble, Value},
+    vault::{self, Clip, Content, Header, Scrolls, Trouble, Value},
 };
 use crate::{
     color::Color,
@@ -115,6 +115,7 @@ pub struct LockedPane {
     password: Entity<TextInput>,
     confirm: Entity<TextInput>,
     picked: Option<String>,
+    scrolls: Scrolls,
     revealed: HashSet<String>,
     /// Whether the list only has logins with a weak or reused password.
     troubled: bool,
@@ -178,6 +179,7 @@ impl LockedPane {
             password,
             confirm,
             picked: None,
+            scrolls: Scrolls::default(),
             revealed: HashSet::new(),
             troubled: false,
             counting: Cell::new(false),
@@ -199,6 +201,7 @@ impl LockedPane {
 
     pub fn select(&mut self, name: &str, cx: &mut Context<Self>) {
         self.picked = None;
+        self.scrolls.to_top();
         self.revealed.clear();
         self.troubled = false;
         if self.open != name {
@@ -213,8 +216,9 @@ impl LockedPane {
         touch(cx);
         self.revealed.clear();
         self.picked = id;
+        self.scrolls.page.set_offset(Default::default());
         let owner = self.secrets.entity_id();
-        if !vault::side_by_side(owner, cx) {
+        if sidebar::stacked(owner, cx) {
             sidebar::to_top(owner, cx);
         }
         cx.notify();
@@ -927,11 +931,15 @@ impl LockedPane {
     /// The entries in a vault next to the one that's picked, or only one of the two when there's no space for both.
     fn opened_list(&self, mut header: Header, vault: &LockedVault, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let owner = self.secrets.entity_id();
-        let trouble = self.problem.clone().map(|p| problem(p, theme));
-        let page = |header: Header| div().flex().flex_col().flex_grow(1.).gap_4().child(header.render(theme)).children(trouble);
+        let trouble = self.problem.clone().map(|p| problem(p, theme).into_any_element());
+        let page = |header: Header, content: Content, cx: &gpui::App| {
+            vault::page(owner, Some(header), trouble, content, &self.scrolls, theme, cx)
+        };
         let opened = match self.opened.get(&vault.id) {
-            None => return page(header).child(hint("Opening…", theme)).into_any_element(),
-            Some(Err(trouble)) => return page(header).child(problem(trouble.clone(), theme)).into_any_element(),
+            None => return page(header, Content::Page(hint("Opening…", theme).into_any_element()), cx),
+            Some(Err(trouble)) => {
+                return page(header, Content::Page(problem(trouble.clone(), theme).into_any_element()), cx);
+            }
             Some(Ok(opened)) => opened,
         };
         let query = self.search.read(cx).value().to_owned();
@@ -946,13 +954,14 @@ impl LockedPane {
         let picked = shown.iter().find(|(id, _)| self.picked.as_ref() == Some(id)).or(shown.first().filter(|_| wide)).copied();
         if let Some((id, entry)) = picked.filter(|_| !wide) {
             let name = if vault.personal { "Personal".to_owned() } else { vault.title.clone() };
-            return div()
+            let content = div()
                 .flex()
                 .flex_col()
                 .gap_4()
                 .child(link("back", format!("‹ {name}"), theme).on_click(cx.listener(|this, _, _, cx| this.pick(None, cx))))
                 .child(self.details(id, entry, troubles.get(id), theme, cx))
                 .into_any_element();
+            return vault::page(owner, None, None, Content::Page(content), &self.scrolls, theme, cx);
         }
         if !troubles.is_empty() {
             let text = if troubled { "Show all".to_owned() } else { format!("{} to change", troubles.len()) };
@@ -970,7 +979,8 @@ impl LockedPane {
         }
         if shown.is_empty() {
             let text = if query.trim().is_empty() { "Nothing here yet." } else { "Nothing matches." };
-            return page(header).child(centered(hint(text, theme).into_any_element())).into_any_element();
+            let empty = centered(hint(text, theme).into_any_element()).into_any_element();
+            return page(header, Content::Page(empty), cx);
         }
         let current = picked.map(|(id, _)| id.clone());
         let mut list = div();
@@ -992,7 +1002,7 @@ impl LockedPane {
             );
         }
         let details = picked.map(|(id, entry)| self.details(id, entry, troubles.get(id), theme, cx));
-        page(header).child(vault::panes(owner, list, details, theme, cx)).into_any_element()
+        page(header, Content::List(list, details), cx)
     }
 
     /// `named` vaults keep their header while locked, for its buttons.
@@ -1006,15 +1016,13 @@ impl LockedPane {
             Some(Ok(view)) if unlocked(cx).is_none() => Some(self.unlock_gate(view, theme, cx)),
             _ => None,
         };
-        let section = div().flex().flex_col().gap_4();
-        if let Some(gate) = gate {
-            return section.when(named, |el| el.child(header.render(theme))).flex_grow(1.).child(centered(gate)).into_any_element();
-        }
-        match (&self.keyring, self.current()) {
-            (Some(Err(trouble)), _) => section.child(header.render(theme)).child(problem(trouble.clone(), theme)).into_any_element(),
-            (Some(Ok(_)), Some(vault)) => self.opened_list(header, &vault, theme, cx),
-            _ => section.child(header.render(theme)).child(hint("Loading…", theme)).into_any_element(),
-        }
+        let (header, content) = match (gate, &self.keyring, self.current()) {
+            (Some(gate), ..) => (Some(header).filter(|_| named), centered(gate).into_any_element()),
+            (None, Some(Err(trouble)), _) => (Some(header), problem(trouble.clone(), theme).into_any_element()),
+            (None, Some(Ok(_)), Some(vault)) => return self.opened_list(header, &vault, theme, cx),
+            _ => (Some(header), hint("Loading…", theme).into_any_element()),
+        };
+        vault::page(self.secrets.entity_id(), header, None, Content::Page(content), &self.scrolls, theme, cx)
     }
 
     /// How many entries a vault has.

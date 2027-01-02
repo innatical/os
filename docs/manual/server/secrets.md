@@ -38,9 +38,9 @@ A service in the [deploy file](deploy-file.md) lists the secrets it needs by nam
 
 ![A service looks in its own vault first, then in its project's, then in the shared one](../images/secrets.webp)
 
-Set them on the Secrets page in Deploy, or from your computer. A service with a missing secret waits, and Deploy shows which one.
+To set them, open **Deploy**, then **Secrets**, and choose a project or **Shared**. You can also open a project and press **Secrets**, or set them from your computer. A service with a missing secret waits, and Deploy shows which one.
 
-![Secrets in Deploy, grouped by the service they belong to](../images/server-deploy-secrets.webp)
+![Secrets in Deploy](../images/server-deploy-secrets.webp)
 
 ```sh
 inn os secrets set API_KEY --service api

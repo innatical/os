@@ -2,7 +2,7 @@ use std::{collections::HashMap, time::Duration};
 
 use api::{Deployment, EntryStatus, TrafficDomain, TrafficEntry};
 use gpui::{
-    AnyElement, AppContext, ClipboardItem, Context, Entity, FontWeight, IntoElement, ParentElement,
+    AnyElement, AppContext, ClipboardItem, Context, Entity, FontWeight, InteractiveElement, IntoElement, ParentElement,
     Render, SharedString, StatefulInteractiveElement, Styled, Task, Window, div,
     prelude::FluentBuilder, px,
 };
@@ -10,13 +10,12 @@ use gpui::{
 use super::{
     Go, Route,
     shared::{
-        Busy, Done, GREEN, Live, RED, RESTING, Shown, ago, amber_text, code, dot, heading, hint, list, red_text,
+        Busy, Done, GREEN, Live, RED, RESTING, Shown, ago, amber_text, code, confirm, dot, fitted, heading, hint, list, red_text,
     },
 };
 use crate::{
     MONO,
     color::Color,
-    dialog,
     format::day,
     parts::problem,
     session::Session,
@@ -40,6 +39,10 @@ fn host(address: &str) -> String {
         Some((h, port)) if port.chars().all(|c| c.is_ascii_digit()) => h.to_owned(),
         _ => address.to_owned(),
     }
+}
+
+fn column() -> gpui::Div {
+    div().flex().flex_none().justify_center().w(px(74.))
 }
 
 pub struct TrafficPage {
@@ -159,70 +162,43 @@ impl TrafficPage {
     fn entry_row(
         &self,
         entry: &TrafficEntry,
-        first: bool,
         view: &Deployment,
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let status = self.statuses.get(&entry.id);
-        let mut notes: Vec<&str> = Vec::new();
-        if entry.entry && entry.ports && status.is_some_and(|s| s.listening) {
-            notes.push("Listening on 80 and 443");
-        }
-        if let Some(status) = status.filter(|_| entry.entry && view.traffic.tunnel.is_some()) {
-            notes.push(if status.tunnel {
-                "Tunnel connected"
-            } else {
-                "Tunnel starting"
-            });
-        }
-        if entry.entry && entry.only {
-            notes.push("Runs no services");
-        }
-        let address = if entry.entry && !notes.is_empty() {
-            format!("{} · {}", host(&entry.address), notes.join(" · "))
-        } else {
-            host(&entry.address)
+        let status = self.statuses.get(&entry.id).filter(|_| entry.entry);
+        let trouble = match status {
+            Some(EntryStatus { problem: Some(code), .. }) => Some((entry_problem(code), red_text(theme))),
+            Some(s) if entry.ports && !s.listening => Some(("Opening ports…".to_owned(), theme.mist)),
+            Some(s) if view.traffic.tunnel.is_some() && !s.tunnel => Some(("Starting the tunnel…".to_owned(), theme.mist)),
+            _ => None,
         };
-        let (a, b, c) = (entry.clone(), entry.clone(), entry.clone());
         let pending = self.pending || !crate::launch::may("traffic", cx);
-        let toggle = |id: &'static str,
-                      title: &'static str,
-                      detail: &'static str,
-                      on: bool,
-                      f: Box<dyn Fn(&mut Self, &mut Context<Self>)>,
-                      cx: &mut Context<Self>| {
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap_4()
-                .child(
-                    div()
-                        .child(title)
-                        .child(div().text_color(theme.mist).child(detail)),
-                )
-                .child(
-                    switch(
-                        SharedString::from(format!("{id}-{}", entry.id)),
-                        on,
-                        pending,
-                        theme,
+        let (on, ports, only) = (entry.entry, entry.ports, entry.only);
+        let switches = [
+            ("entry", on, true, (Some(!on), None, None)),
+            ("ports", ports, on, (None, Some(!ports), None)),
+            ("only", only, on, (None, None, Some(!only))),
+        ];
+        let switches: Vec<_> = switches
+            .into_iter()
+            .map(|(id, on, shown, change)| {
+                let entry = entry.clone();
+                column().when(shown, |el| {
+                    el.child(
+                        switch(SharedString::from(format!("{id}-{}", entry.id)), on, pending, theme).when(!pending, |el| {
+                            el.on_click(cx.listener(move |this, _, _, cx| this.set(&entry, change, cx)))
+                        }),
                     )
-                    .when(!pending, |el| {
-                        el.on_click(cx.listener(move |this, _, _, cx| f(this, cx)))
-                    }),
-                )
-        };
-        let mut item = div()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .px_4()
-            .py_3()
-            .when(!first, |el| {
-                el.border_t_1().border_color(theme.foreground.alpha(0.1))
+                })
             })
+            .collect();
+        div()
+            .px_4()
+            .py(px(11.))
+            .text_size(px(14.))
+            .border_t_1()
+            .border_color(theme.foreground.alpha(0.1))
             .child(
                 div()
                     .flex()
@@ -231,66 +207,26 @@ impl TrafficPage {
                     .child(dot(Color::hex(if entry.up { GREEN } else { RED })))
                     .child(
                         div()
-                            .min_w_0()
+                            .flex()
+                            .flex_wrap()
                             .flex_1()
+                            .min_w_0()
+                            .items_center()
+                            .gap_x_3()
+                            .child(div().truncate().font_weight(FontWeight::MEDIUM).child(entry.name.clone()))
                             .child(
                                 div()
                                     .truncate()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .child(entry.name.clone()),
-                            )
-                            .child(
-                                div()
-                                    .truncate()
-                                    .text_size(px(14.))
+                                    .text_size(px(13.))
                                     .text_color(theme.mist)
                                     .font_family(MONO)
-                                    .child(address),
+                                    .child(host(&entry.address)),
                             ),
                     )
-                    .child(
-                        switch(
-                            SharedString::from(format!("entry-{}", entry.id)),
-                            entry.entry,
-                            pending,
-                            theme,
-                        )
-                        .when(!pending, |el| {
-                            let on = entry.entry;
-                            el.on_click(cx.listener(move |this, _, _, cx| {
-                                this.set(&a, (Some(!on), None, None), cx)
-                            }))
-                        }),
-                    ),
-            );
-        if entry.entry {
-            let (ports, only) = (entry.ports, entry.only);
-            let mut extra = div()
-                .ml_5()
-                .flex()
-                .flex_col()
-                .gap_2()
-                .text_size(px(14.))
-                .child(toggle("ports", "Open ports 80 and 443", "Visitors reach your domains here directly. Turn off if it only runs the Cloudflare Tunnel.", ports, Box::new(move |this, cx| this.set(&b, (None, Some(!ports), None), cx)), cx))
-                .child(toggle("only", "Entry only", "Keep services off this server so it only handles traffic.", only, Box::new(move |this, cx| this.set(&c, (None, None, Some(!only)), cx)), cx));
-            if let Some(code) = status.and_then(|s| s.problem.clone()) {
-                extra = extra.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .text_color(red_text(theme))
-                        .child(
-                            icon("triangle-exclamation")
-                                .size_3()
-                                .text_color(red_text(theme)),
-                        )
-                        .child(entry_problem(&code)),
-                );
-            }
-            item = item.child(extra);
-        }
-        item.into_any_element()
+                    .children(switches),
+            )
+            .children(trouble.map(|(text, ink)| div().pl_5().pt_1().text_color(ink).child(text)))
+            .into_any_element()
     }
 
     fn certificate(
@@ -307,10 +243,10 @@ impl TrafficPage {
             return (problem.clone(), false);
         }
         if domain.sealed {
-            return ("Encrypted by the service itself".into(), true);
+            return ("Handled by the service".into(), true);
         }
         if !needed || domain.through.as_deref() == Some("tunnel") {
-            return ("Secured by Cloudflare".into(), true);
+            return ("Cloudflare".into(), true);
         }
         match issuing.map(|i| i.state.as_str()) {
             Some("issuing") => ("Getting a certificate…".into(), true),
@@ -321,14 +257,8 @@ impl TrafficPage {
                 false,
             ),
             _ => match &domain.certificate {
-                Some(cert) if cert.own => (
-                    format!("Secured until {} with your own certificate", day(cert.expires_at)),
-                    true,
-                ),
-                Some(cert) => (
-                    format!("Secured until {}, renews itself", day(cert.expires_at)),
-                    true,
-                ),
+                Some(cert) if cert.own => (format!("Yours, until {}", day(cert.expires_at)), true),
+                Some(_) => (String::new(), true),
                 None => ("Waiting for a certificate".into(), true),
             },
         }
@@ -352,11 +282,10 @@ impl TrafficPage {
             button(
                 "retry-certs",
                 "Try again",
-                Variant::Ghost,
+                Variant::Outline,
                 Size::Small,
                 theme,
             )
-            .text_color(theme.mist)
             .disabled(self.pending)
             .when(!self.pending, |el| {
                 el.on_click(cx.listener(|this, _, _, cx| {
@@ -381,87 +310,71 @@ impl TrafficPage {
                     .gap_x_1()
                     .text_size(px(14.))
                     .text_color(theme.mist)
-                    .child("Give a service a domain with")
+                    .child("None yet. Add")
                     .child(code("domains = [\"app.example.com\"]", theme))
-                    .child("in the deploy file."),
+                    .child("to a service."),
             );
         } else {
-            let mut rows = list(theme);
-            for (i, domain) in view.traffic.domains.iter().enumerate() {
+            let count = view.traffic.domains.len();
+            let rows = view.traffic.domains.iter().enumerate().map(|(i, domain)| {
                 let (text, fine) = self.certificate(domain, view, needed);
-                let go = self.go.clone();
-                let app = domain.service.clone();
-                rows = rows.child(
-                    super::shared::row(i == 0, theme)
-                        .child(
-                            icon(if fine { "lock" } else { "triangle-exclamation" })
-                                .size(px(13.))
-                                .text_color(if fine { theme.mist } else { Color::hex(RED) }),
-                        )
-                        .child(
-                            div()
-                                .min_w_0()
-                                .flex_1()
-                                .child(
-                                    div()
-                                        .truncate()
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .child(domain.domain.clone()),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(14.))
-                                        .text_color(if fine { theme.mist } else { red_text(theme) })
-                                        .child(text),
-                                )
-                                .when(!domain.rules.is_empty(), |el| {
-                                    el.child(
-                                        div()
-                                            .text_size(px(14.))
-                                            .text_color(theme.mist)
-                                            .child(domain.rules.join(" \u{b7} ")),
-                                    )
-                                }),
-                        )
-                        .children((!domain.service.is_empty()).then(|| {
-                            button(
-                                SharedString::from(format!("domain-{}", domain.domain)),
-                                format!(
-                                    "{}{}",
-                                    domain.service,
-                                    if domain.ports.is_empty() {
-                                        " (not running yet)"
-                                    } else {
-                                        ""
-                                    }
-                                ),
-                                Variant::Ghost,
-                                Size::Small,
-                                theme,
-                            )
-                            .text_color(theme.mist)
-                            .on_click(move |_, _, cx| go(Route::Item(app.clone()), cx))
-                        })),
-                );
-            }
-            section = section.child(rows);
+                let notes = div().text_color(theme.mist);
+                self.opens(format!("domain-{}", domain.domain), i == 0, i + 1 == count, &domain.service, theme)
+                    .child(
+                        icon(if fine { "lock" } else { "triangle-exclamation" })
+                            .size(px(12.))
+                            .flex_none()
+                            .text_color(if fine { theme.mist } else { Color::hex(RED) }),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .child(div().truncate().font_weight(FontWeight::MEDIUM).child(domain.domain.clone()))
+                            .when(!fine, |el| el.child(div().text_color(red_text(theme)).child(text.clone())))
+                            .when(!domain.rules.is_empty(), |el| el.child(notes.child(domain.rules.join(" \u{b7} ")))),
+                    )
+                    .when(fine && !text.is_empty(), |el| {
+                        el.child(div().flex_none().text_color(theme.mist).child(text))
+                    })
+                    .when(!domain.service.is_empty(), |el| el.child(self.served(&domain.service, domain.ports.is_empty(), theme)))
+            });
+            section = section.child(list(theme).text_size(px(14.)).children(rows));
             let by_hand = view.traffic.domains.iter().any(|d| d.through.is_none());
             if !public.is_empty() && by_hand {
-                let targets = public
-                    .iter()
-                    .map(|e| format!("{} ({})", host(&e.address), e.name))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                section = section.child(hint(
-                    format!(
-                        "Point each domain at {} public IP with an A record, or an AAAA record for IPv6: {targets}. List more than one so visitors still get through if one goes down.",
-                        if public.len() == 1 { "this entry's" } else { "these entries'" }
-                    ),
-                    theme,
-                ));
+                let names = public.iter().map(|e| e.name.as_str()).collect::<Vec<_>>().join(" and ");
+                section = section.child(hint(format!("In DNS, point them at the public IP of {names}."), theme));
             }
         }
         section.into_any_element()
+    }
+
+    /// A row that opens `service`.
+    fn opens(&self, id: String, first: bool, last: bool, service: &str, theme: &Theme) -> gpui::Stateful<gpui::Div> {
+        let (go, app, hover) = (self.go.clone(), service.to_owned(), theme.hover);
+        fitted(div(), first, last)
+            .id(SharedString::from(id))
+            .flex()
+            .items_center()
+            .gap_3()
+            .px_4()
+            .py(px(11.))
+            .when(!first, |el| el.border_t_1().border_color(theme.foreground.alpha(0.1)))
+            .when(!app.is_empty(), |el| {
+                el.cursor_pointer().hover(move |s| s.bg(hover)).on_click(move |_, _, cx| go(Route::Item(app.clone()), cx))
+            })
+    }
+
+    fn served(&self, service: &str, resting: bool, theme: &Theme) -> gpui::Div {
+        let service = service.to_owned();
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap_2()
+            .text_color(theme.mist)
+            .child(if resting { format!("{service} · not running") } else { service })
+            .child(icon("chevron-right").size(px(11.)).text_color(theme.mist))
     }
 
     fn ports(&self, view: &Deployment, theme: &Theme) -> Option<AnyElement> {
@@ -469,38 +382,16 @@ impl TrafficPage {
             return None;
         }
         let open = view.traffic.entries.iter().any(|e| e.entry && e.ports);
-        let mut rows = list(theme);
-        for (i, port) in view.traffic.public.iter().enumerate() {
-            let go = self.go.clone();
-            let app = port.service.clone();
+        let count = view.traffic.public.len();
+        let rows = view.traffic.public.iter().enumerate().map(|(i, port)| {
             let kind = if port.udp { "UDP" } else { "TCP" };
-            let text = if port.to == port.port {
-                kind.to_owned()
-            } else {
-                format!("{kind} to port {} of the service", port.to)
-            };
-            rows = rows.child(
-                super::shared::row(i == 0, theme)
-                    .child(
-                        div()
-                            .min_w_0()
-                            .flex_1()
-                            .child(div().font_weight(FontWeight::MEDIUM).child(port.port.to_string()))
-                            .child(div().text_size(px(14.)).text_color(theme.mist).child(text)),
-                    )
-                    .child(
-                        button(
-                            SharedString::from(format!("public-{}-{kind}", port.port)),
-                            port.service.clone(),
-                            Variant::Ghost,
-                            Size::Small,
-                            theme,
-                        )
-                        .text_color(theme.mist)
-                        .on_click(move |_, _, cx| go(Route::Item(app.clone()), cx)),
-                    ),
-            );
-        }
+            let text = if port.to == port.port { kind.to_owned() } else { format!("{kind} → {}", port.to) };
+            self.opens(format!("public-{}-{kind}", port.port), i == 0, i + 1 == count, &port.service, theme)
+                .child(div().font_weight(FontWeight::MEDIUM).child(port.port.to_string()))
+                .child(div().flex_1().text_color(theme.mist).child(text))
+                .child(self.served(&port.service, false, theme))
+        });
+        let rows = list(theme).text_size(px(14.)).children(rows);
         Some(
             div()
                 .flex()
@@ -512,7 +403,7 @@ impl TrafficPage {
                         div()
                             .text_size(px(14.))
                             .text_color(amber_text(theme))
-                            .child("They open once an entry server has open ports."),
+                            .child("Closed until an entry server has open ports."),
                     )
                 })
                 .child(rows)
@@ -521,18 +412,8 @@ impl TrafficPage {
     }
 
     fn tunnel(&self, view: &Deployment, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        let entries: Vec<String> = view
-            .traffic
-            .entries
-            .iter()
-            .filter(|e| e.entry)
-            .map(|e| e.name.clone())
-            .collect();
         let service = format!("http://localhost:{}", view.traffic.internal_port);
-        let mut section = div().flex().flex_col().gap_3().child(heading("Cloudflare Tunnel", None)).child(hint(
-            "Reach your domains through Cloudflare without opening any ports. Every entry server runs a connector, so the tunnel stays up if one goes down.",
-            theme,
-        ));
+        let mut section = div().flex().flex_col().gap_3().child(heading("Cloudflare Tunnel", None));
         let manages = crate::launch::may("traffic", cx);
         match &view.traffic.tunnel {
             Some(tunnel) => {
@@ -547,14 +428,28 @@ impl TrafficPage {
                         .rounded_2xl()
                         .border_1()
                         .border_color(theme.foreground.alpha(0.1))
-                        .child(div().flex().items_center().gap_2().font_weight(FontWeight::MEDIUM).child(icon("cloud").size_4().text_color(theme.primary)).child("Connected").child(div().font_weight(FontWeight::NORMAL).text_color(theme.mist).child(format!("by {} {}", tunnel.by, ago(Some(tunnel.set_at))))))
-                        .child(hint(
-                            format!(
-                                "{} In Cloudflare, add a public hostname for each domain with this service:",
-                                if entries.is_empty() { "Turn on an entry server above so the connector has somewhere to run.".to_owned() } else { format!("Running on {}.", entries.join(", ")) }
-                            ),
-                            theme,
-                        ))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .text_size(px(14.))
+                                .child(icon("cloud").size_4().text_color(theme.primary))
+                                .child(div().font_weight(FontWeight::MEDIUM).child("Connected"))
+                                .child(div().flex_1().min_w_0().truncate().text_color(theme.mist).child(format!("{}, {}", tunnel.by, ago(Some(tunnel.set_at)))))
+                                .children(manages.then(|| confirm(
+                                    "disconnect-tunnel",
+                                    "Disconnect",
+                                    "Disconnect the Cloudflare Tunnel?",
+                                    "Domains that use it stop working.",
+                                    self.pending,
+                                    theme,
+                                    move |cx| {
+                                        let _ = this.update(cx, |this, cx| this.act(cx, async |api| api.remove_tunnel().await.map(Done::View)));
+                                    },
+                                ))),
+                        )
+                        .child(hint("Service for each public hostname in Cloudflare:", theme))
                         .child(
                             div()
                                 .flex()
@@ -562,21 +457,10 @@ impl TrafficPage {
                                 .gap_2()
                                 .child(div().min_w_0().flex_1().truncate().px_3().py_2().rounded_xl().bg(theme.foreground.alpha(0.05)).font_family(MONO).text_size(px(14.)).child(service))
                                 .child(icon_button("copy-service", "copy", theme).on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(copy.clone())))),
-                        )
-                        .when(manages,|el| el.child(div().flex().child(dialog::confirm_button(
-                            "disconnect-tunnel",
-                            "Disconnect",
-                            "Disconnect the Cloudflare Tunnel?",
-                            "The connectors stop, so your domains stop working through Cloudflare until you connect again.",
-                            self.pending,
-                            theme,
-                            move |cx| {
-                                let _ = this.update(cx, |this, cx| this.act(cx, async |api| api.remove_tunnel().await.map(Done::View)));
-                            },
-                        )))),
+                        ),
                 );
             }
-            None if !manages => section = section.child(hint("It isn't connected.", theme)),
+            None if !manages => section = section.child(hint("Not connected", theme)),
             None => {
                 let ready = !self.token.read(cx).value().trim().is_empty() && !self.pending;
                 section = section.child(
@@ -618,22 +502,34 @@ impl Render for TrafficPage {
             return div().into_any_element();
         };
         let none = !view.traffic.entries.iter().any(|e| e.entry);
-        let mut rows = list(&theme);
-        for (i, entry) in view.traffic.entries.iter().enumerate() {
-            rows = rows.child(self.entry_row(entry, i == 0, &view, &theme, cx));
+        let mut rows = list(&theme).child(
+            div()
+                .flex()
+                .items_center()
+                .gap_3()
+                .px_4()
+                .py(px(10.))
+                .text_size(px(14.))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme.mist)
+                .whitespace_nowrap()
+                .child(div().flex_1().child("Server"))
+                .children(["Entry", "Open ports", "Entry only"].map(|name| column().child(name))),
+        );
+        for entry in &view.traffic.entries {
+            rows = rows.child(self.entry_row(entry, &view, &theme, cx));
         }
         div()
             .flex()
             .flex_col()
             .gap_8()
-            .child(hint("Entry servers take visitors for your domains and spread them across healthy copies of each service, wherever they run.", &theme))
             .child(
                 div()
                     .flex()
                     .flex_col()
                     .gap_3()
                     .child(heading("Entry servers", None))
-                    .when(none, |el| el.child(div().text_size(px(14.)).text_color(amber_text(&theme)).child("Turn on at least one entry so your domains can be reached.")))
+                    .when(none, |el| el.child(div().text_size(px(14.)).text_color(amber_text(&theme)).child("Turn one on so your domains can be reached.")))
                     .child(rows),
             )
             .child(self.domains(&view, &theme, cx))

@@ -88,7 +88,7 @@ def archive(version, arch):
     return BUILDS / f"innos-server-{version}-{arch}.tar.gz"
 
 
-def build(version, arches):
+def build(version, arches, keep_ui):
     target = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target"))
     env = os.environ | {"INNOS_VERSION": version, "COPYFILE_DISABLE": "1"}
     env |= {f"CARGO_TARGET_{arch.upper()}_UNKNOWN_LINUX_MUSL_LINKER": "rust-lld" for arch in ARCHES}
@@ -96,7 +96,7 @@ def build(version, arches):
     ui = BUILDS / "server-ui-dev"
     with ThreadPoolExecutor() as both:
         jobs = [
-            both.submit(logged, "ui", ["./scripts/web.sh", "web", str(ui)], env=env),
+            *([] if keep_ui else [both.submit(logged, "ui", ["./scripts/web.sh", "web", str(ui)], env=env)]),
             both.submit(
                 logged, "server", ["apps/build.sh"], ["./scripts/base2histogram.sh"],
                 *[["cargo", "zigbuild", "--release", "--locked", "-p", "innos-server", "-p", "innos-cli", "--target", t] for t in triples],
@@ -153,6 +153,7 @@ def main():
     args = argparse.ArgumentParser(prog="just server update", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     args.add_argument("servers", nargs="*")
     args.add_argument("--dirty", action="store_true", help="build changes that aren't committed too")
+    args.add_argument("--keep-ui", action="store_true", help="reuse the web UI from the last build")
     args.add_argument("--build", action="store_true", help="only build, and install it later with --install")
     args.add_argument("--install", metavar="VERSION", help=f"install one of the last {KEPT} builds, such as to go back")
     args = args.parse_args()
@@ -193,7 +194,9 @@ def main():
         # A release this checkout contains has to look older, or the servers would offer to go back to it.
         version = next_version([seen["version"] for seen in now.values()] + git("tag", "--merged", "HEAD", "-l", "v*").split())
         print(f"Building {version} from {git('log', '-1', '--format=%h %s')}{' with uncommitted changes' if changed else ''}", flush=True)
-        build(version, arches)
+        if args.keep_ui and not (BUILDS / "server-ui-dev/boot.js").exists():
+            stop("there's no web UI from an earlier build to keep")
+        build(version, arches, args.keep_ui)
         if args.build:
             print(f"Built. Install it with: just server update --install {version}")
             return

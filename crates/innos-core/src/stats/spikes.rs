@@ -113,11 +113,19 @@ fn container(pid: u32) -> Option<String> {
 /// What each process used since the last reading. Commands that started and ended in between count for their parent.
 fn used(before: &Reading, now: &Reading) -> HashMap<u32, u64> {
     let same = |pid: &u32, proc: &Proc| before.procs.get(pid).filter(|old| old.started == proc.started);
+    let gone = |pid: &u32| {
+        before.procs.get(pid).filter(|old| now.procs.get(pid).is_none_or(|proc| proc.started != old.started))
+    };
     let mut counted: HashMap<u32, u64> = HashMap::new();
-    for (pid, old) in &before.procs {
-        if now.procs.get(pid).is_none_or(|proc| proc.started != old.started) {
-            *counted.entry(old.parent).or_default() += old.own + old.ended;
+    for old in before.procs.keys().filter_map(gone) {
+        let mut parent = old.parent;
+        for _ in 0..before.procs.len() {
+            match gone(&parent) {
+                Some(between) => parent = between.parent,
+                None => break,
+            }
         }
+        *counted.entry(parent).or_default() += old.own + old.ended;
     }
     now.procs
         .iter()
@@ -251,6 +259,13 @@ mod tests {
         let before = reading(0, 0, &[(7, 1, "shim", 10, 0), (9, 7, "check", 30, 0)]);
         let now = reading(0, 0, &[(7, 1, "shim", 12, 75)]);
         assert_eq!(used(&before, &now), HashMap::from([(7, 2 + 45)]));
+    }
+
+    #[test]
+    fn commands_that_end_together_arent_counted_twice() {
+        let before = reading(0, 0, &[(7, 1, "sshd", 10, 0), (8, 7, "session", 40, 0), (9, 8, "upload", 300, 0)]);
+        let now = reading(0, 0, &[(7, 1, "sshd", 10, 355)]);
+        assert_eq!(used(&before, &now), HashMap::from([(7, 15)]));
     }
 
     #[test]

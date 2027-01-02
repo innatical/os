@@ -1373,20 +1373,23 @@ impl Cluster {
                 self.write(Command::SetCloud(Some(mine.clone()))).await
             }
             (Some(theirs), Some(mine)) if same(theirs, mine) => Ok(()),
-            (Some(theirs), Some(mine)) if linked_here && theirs.origin == me => {
+            (Some(theirs), Some(mine))
+                if linked_here && theirs.origin == me && theirs.key != mine.key =>
+            {
                 self.write(Command::SetCloud(Some(mine.clone()))).await
             }
-            (Some(theirs), Some(mine)) if leader && theirs.key == mine.key => {
-                let renewed = cloud::Secrets {
-                    origin: theirs.origin,
-                    ..mine.clone()
-                };
-                self.write(Command::SetCloud(Some(renewed))).await
+            (Some(theirs), Some(mine))
+                if theirs.key == mine.key
+                    && let Some(better) =
+                        mine.better(theirs, leader, linked_here && theirs.origin == me) =>
+            {
+                self.write(Command::SetCloud(Some(better))).await
             }
             (Some(theirs), _)
                 if linked_there
                     && theirs.origin != 0
-                    && (theirs.origin != me || mine.is_none()) =>
+                    && (theirs.origin != me
+                        || mine.as_ref().is_none_or(|mine| mine.key == theirs.key)) =>
             {
                 let local = shared.mode.as_deref() == Some("local");
                 cloud::adopt(&self.data_dir, store, accounts, theirs, local).await

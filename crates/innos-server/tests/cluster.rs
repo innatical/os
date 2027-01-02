@@ -779,6 +779,53 @@ async fn the_clusters_cloud_link_reaches_every_server_and_one_holds_the_tunnel()
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_leaders_new_certificate_settles_when_another_server_made_the_link() {
+    let mut a = Node::new().await;
+    let b = Node::new().await;
+    let c = Node::new().await;
+    link_to_cloud(&a).await;
+    a.cluster.create("Docky").await.unwrap();
+    a.cluster.set_mode("cloud").await.unwrap();
+    let token = a.cluster.token().await.unwrap();
+    b.cluster.join(&token).await.unwrap();
+    c.cluster.join(&token).await.unwrap();
+    let chain = |node: &Node| fs::read_to_string(node.dir.join("tls/chain.pem")).unwrap_or_default();
+    eventually("every server votes and has the certificate", || async {
+        let voters = a.view().await.servers.iter().filter(|s| s.role == Role::Voter && s.health == Health::Up).count();
+        voters == 3 && [&b, &c].iter().all(|node| chain(node) == "CHAIN")
+    })
+    .await;
+
+    a.cluster.stop().await;
+    eventually("another server leads", || async {
+        b.cluster.leading().await || c.cluster.leading().await
+    })
+    .await;
+    fs::remove_dir_all(a.dir.join("tls")).unwrap();
+    let leader = if b.cluster.leading().await { &b } else { &c };
+    fs::write(leader.dir.join("tls/chain.pem"), "RENEWED").unwrap();
+    a.restart().await;
+    assert!(!a.cluster.leading().await);
+
+    eventually("every server has the new certificate", || async {
+        [&a, &b, &c].iter().all(|node| chain(node) == "RENEWED")
+    })
+    .await;
+    let written = || async {
+        let options = sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(leader.dir.join("cluster/cluster.db"))
+            .read_only(true);
+        let pool = sqlx::SqlitePool::connect_with(options).await.unwrap();
+        sqlx::query_scalar::<_, i64>("SELECT max(idx) FROM raft_log").fetch_one(&pool).await.unwrap()
+    };
+    let before = written().await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let added = written().await - before;
+    assert!(added < 10, "the servers keep replacing each other's copy: {added} writes in 3 seconds");
+    assert!([&a, &b, &c].iter().all(|node| chain(node) == "RENEWED"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn resetting_to_old_state_leaves_newly_shared_tables_alone() {
     use innos_server::cluster::rows::{Mirror, Rows};
     let a = Node::new().await;

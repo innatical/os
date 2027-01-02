@@ -26,6 +26,23 @@ pub struct Secrets {
     pub origin: u64,
 }
 
+impl Secrets {
+    /// What this server should share about the same link, or nothing when it should take what's shared.
+    pub fn better(&self, shared: &Self, leads: bool, linked_it: bool) -> Option<Self> {
+        let (first, second) = match (leads, linked_it) {
+            (true, _) => (self, shared),
+            (false, true) => (shared, self),
+            (false, false) => return None,
+        };
+        let better = Self {
+            tls: first.tls.clone().or_else(|| second.tls.clone()),
+            linux_user: first.linux_user.clone().or_else(|| second.linux_user.clone()),
+            ..shared.clone()
+        };
+        (better != *shared).then_some(better)
+    }
+}
+
 const ADOPTED: &str = "device.key.cluster";
 
 fn read(path: &Path) -> io::Result<Option<String>> {
